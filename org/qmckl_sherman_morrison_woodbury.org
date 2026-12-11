@@ -1,0 +1,2522 @@
+#+TITLE: Sherman-Morrison-Woodbury
+#+SETUPFILE: ../tools/theme.setup
+#+INCLUDE: ../tools/lib.org
+
+* Introduction
+
+  In quantum Monte Carlo the wave function is expanded over Slater
+  determinants,
+
+  \[
+  \Psi(R) = \sum_{k=1}^{N_\text{det}} c_k \det S_k^\uparrow(R^\uparrow)
+                                        \det S_k^\downarrow(R^\downarrow),
+  \]
+
+  and the kinetic energy of the walkers is computed from the inverses of the
+  Slater matrices through
+
+  \[
+  \partial_{r_i} \det S = \det S \, \mathrm{Tr}\left(S^{-1} \partial_{r_i} S
+  \right).
+  \]
+
+  A single-electron move only changes one row of a Slater matrix, so the
+  inverse does not have to be recomputed from scratch: the change is a rank-1
+  update and the new inverse follows from the previous one.
+
+  Writing $S' = S + e_m u^T$, where $u$ is the change of the row $m$ of $S$ and
+  $e_m$ is the $m$-th column of the identity matrix, the Sherman-Morrison (SM)
+  formula gives
+
+  \[
+  S'^{-1} = S^{-1} - \frac{\left(S^{-1} e_m\right)\left(u^T S^{-1}\right)}
+                        {1 + u^T S^{-1} e_m},
+  \]
+
+  which costs $O(\mathrm{Dim}^2)$ instead of the $O(\mathrm{Dim}^3)$ of a full
+  inversion.
+
+  Applying $K$ updates one after the other is exact in exact arithmetic but not
+  in floating point: even when the fully updated matrix is invertible, one of
+  the intermediate matrices can be singular or so ill-conditioned that its
+  inverse is meaningless. The update that triggers this is detected with the
+  break-down parameter
+
+  \[
+  0 < \beta \ll 1,
+  \]
+
+  by testing the denominator $d = 1 + u^T S^{-1} e_m$: $d = 0$ is equivalent to
+  $\det S' = 0$, and the update is rejected when $|d| < \beta$. The quality of
+  the final inverse is measured with the residual matrix
+
+  \[
+  \rho = S S^{-1} - I,
+  \]
+
+  and the result is accepted when
+
+  \[
+  \|\rho\|_\text{max} < \tau,
+  \]
+
+  with a tolerance $0 < \tau \ll 1$. Values of $\beta = 10^{-3}$ and
+  $\tau = 10^{-3}$ are customary.
+
+  Two families of kernels avoid the break-down. Slagel's splitting halves the
+  update that would produce a singular intermediate matrix, applies one half
+  immediately and keeps the other half for later: the denominator of each half
+  is close to one, and the number of splits stays finite because the fully
+  updated matrix is invertible. The Woodbury identity, on the other hand,
+  applies all the $K$ updates at once:
+
+  \[
+  \left(S + U C V\right)^{-1} = S^{-1} - S^{-1} U
+                                \left(C^{-1} + V S^{-1} U\right)^{-1} V S^{-1},
+  \]
+
+  where $U$ is $\mathrm{Dim} \times K$, $C$ is $K \times K$ and $V$ is
+  $K \times \mathrm{Dim}$. With $C = I$, the columns of $U$ are the $K$ columns
+  of the identity matrix that the updates modify and the rows of $V$ are the
+  update vectors, so that the only matrix to invert is the $K \times K$ matrix
+  $B = I + V S^{-1} U$. An update cycle contains a small number of rank-1
+  updates, most often one, two or three, so the module provides kernels for a
+  single update, for $K$ updates with splitting, and specialized kernels that
+  invert the $2 \times 2$ and $3 \times 3$ matrices $B$ with explicit formulas.
+
+  This module provides:
+
+  - ~qmckl_sm_naive~: the $K$ updates are applied in the given order and the
+    kernel fails when a break-down occurs;
+  - ~qmckl_sm_splitting_core~: the same, except that an update that would break
+    down is halved and its second half is returned in a queue;
+  - ~qmckl_sm_splitting~: ~qmckl_sm_splitting_core~ applied recursively until
+    the queue is empty, which always succeeds;
+  - ~qmckl_woodbury_2x2~ and ~qmckl_woodbury_3x3~: two or three updates
+    applied at once with the Woodbury identity.
+
+** Conventions
+
+     The $\mathrm{Dim} \times \mathrm{Dim}$ Slater matrix $S$ is stored
+     column-major, as everywhere in QMCkl (see ~qmckl_blas~), with a leading
+     dimension ~LDS~: the element $(i,j)$ of a matrix $A$ is at
+     ~A[i-1 + (j-1)*LDS]~ in C, which is the element $(i,j)$ of the Fortran
+     array ~real*8 :: A(LDS,Dim)~. ~LDS~ must be larger than or equal to
+     ~Dim~. The kernels update the inverse in place.
+
+     The extra elements of each column, between ~Dim~ and ~LDS~, are padding:
+     the kernels never read them and never write them, so their content is
+     irrelevant. Padding the leading dimension to a multiple of 8 keeps every
+     column on a 64-byte boundary, which is what the HPC kernels want; this is
+     a performance recommendation, not a requirement. Arrays allocated with
+     ~qmckl_malloc~ are 64-byte aligned, so the recommendation costs nothing
+     but a rounding of the leading dimension.
+
+     An update is identified by the row it modifies, ~Updates_index[k]~, which
+     is a one-based row index. The change of that row is the vector
+     ~Updates[k*Dim ... k*Dim + Dim - 1]~: the $K$ vectors are stored
+     contiguously, without padding, so that the array ~Updates~ holds
+     ~K*Dim~ elements. The corresponding operation on the Slater matrix is
+     $S \leftarrow S + \sum_k e_{m_k} u_k^T$.
+
+     When a ~determinant~ pointer is passed, it is multiplied by the ratio of
+     the determinants of the updated and of the original Slater matrix; when
+     it is ~NULL~ the determinant is not computed. When a kernel returns
+     ~QMCKL_FAILURE~, the inverse and the determinant are left unchanged.
+
+     The algorithms, their analysis and the vocabulary used above (break-down
+     parameter, tolerance, residual, splitting, blocking) follow the TREX
+     deliverable D1.3, /HPC Sherman-Morrison-Woodbury kernels for QMC
+     applications/, F. Coppens, P. Oliveira and E. Petit (2022).
+
+* Headers
+  #+begin_src elisp :noexport :results none :exports none
+(org-babel-lob-ingest "../tools/lib.org")
+  #+end_src
+
+  #+begin_src c :comments link :tangle (eval c_test) :noweb yes :exports none
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <assert.h>
+#ifdef HAVE_CONFIG_H
+  #include "config.h"
+#endif
+#include "qmckl.h"
+#include "qmckl_sherman_morrison_woodbury_private_func.h"
+#include "sm_test.h"
+
+static qmckl_context context;
+static const double breakdown = 1e-3;
+const double tolerance = 1e-3;
+
+/* Maximum of |A B - I| over the elements, for Dim x Dim column-major
+   matrices with leading dimensions lds and ldb. */
+static double residual(const double* A, const int64_t lds,
+                       const double* B, const int64_t ldb, const int64_t n) {
+  double res = 0.0;
+  for (int64_t i = 0; i < n; i++) {
+    for (int64_t j = 0; j < n; j++) {
+      double x = - ((i == j) ? 1.0 : 0.0);
+      for (int64_t k = 0; k < n; k++) {
+        x += A[i + k*lds] * B[k + j*ldb];
+      }
+      if (fabs(x) > res) res = fabs(x);
+    }
+  }
+  return res;
+}
+
+/* Leading dimension rounded up to a multiple of the SIMD length. */
+static int64_t padded_lds(const int64_t n) {
+#ifdef SIMD_LENGTH
+  return (1 + (n-1)/SIMD_LENGTH)*SIMD_LENGTH;
+#else
+  return n;
+#endif
+}
+
+/* Copy a column-major n x n matrix from leading dimension lda to lds.
+   The elements between n and lds of each column are set to pad. */
+static void padded_copy(double* out, const int64_t lds,
+                        const double* in, const int64_t lda,
+                        const int64_t n, const double pad) {
+  for (int64_t j = 0; j < n; j++) {
+    for (int64_t i = 0; i < n; i++) {
+      out[i + j*lds] = in[i + j*lda];
+    }
+    for (int64_t i = n; i < lds; i++) {
+      out[i + j*lds] = pad;
+    }
+  }
+}
+
+/* True when the padding of every column still holds pad. */
+static bool padding_intact(const double* A, const int64_t lds,
+                           const int64_t n, const double pad) {
+  for (int64_t j = 0; j < n; j++) {
+    for (int64_t i = n; i < lds; i++) {
+      if (A[i + j*lds] != pad) return false;
+    }
+  }
+  return true;
+}
+
+/* Determinant of a column-major n x n matrix, by Gaussian elimination with
+   partial pivoting. Destroys its argument; used only by the tests. */
+static double determinant(double* A, const int64_t n) {
+  double det = 1.0;
+  for (int64_t k = 0; k < n; k++) {
+    int64_t p = k;
+    for (int64_t i = k + 1; i < n; i++) {
+      if (fabs(A[i + k*n]) > fabs(A[p + k*n])) p = i;
+    }
+    if (A[p + k*n] == 0.0) return 0.0;
+    if (p != k) {
+      for (int64_t j = 0; j < n; j++) {
+        const double t = A[k + j*n];
+        A[k + j*n] = A[p + j*n];
+        A[p + j*n] = t;
+      }
+      det = -det;
+    }
+    det *= A[k + k*n];
+    for (int64_t i = k + 1; i < n; i++) {
+      const double f = A[i + k*n] / A[k + k*n];
+      for (int64_t j = k + 1; j < n; j++) {
+        A[i + j*n] -= f * A[k + j*n];
+      }
+    }
+  }
+  return det;
+}
+
+/* S <- S + sum_k e_{m_k} u_k^T, column-major, with leading dimension lds. */
+static void apply_updates(double* S, const int64_t lds, const int64_t n,
+                          const int64_t K, const double* Updates,
+                          const int64_t* Updates_index) {
+  for (int64_t k = 0; k < K; k++) {
+    for (int64_t i = 0; i < n; i++) {
+      S[Updates_index[k] - 1 + i*lds] += Updates[k*n + i];
+    }
+  }
+}
+
+static void check_determinant(const char* const label, const double det,
+                              const double expected) {
+  const double err = fabs(det - expected) / fabs(expected);
+  printf("  %-44s det = %18.10e  rel. error = %6.1e\n", label, det, err);
+  assert(err < 1e-6);
+}
+
+static void check_residual(const char* const label, const double res) {
+  printf("  %-44s max|S S^-1 - I| = %8.1e\n", label, res);
+  assert(res < tolerance);
+}
+
+static void check_close(const char* const label, const double* A,
+                        const double* B, const int64_t len) {
+  double diff = 0.0, scale = 0.0;
+  for (int64_t i = 0; i < len; i++) {
+    if (fabs(A[i] - B[i]) > diff) diff = fabs(A[i] - B[i]);
+    if (fabs(A[i]) > scale) scale = fabs(A[i]);
+  }
+  printf("  %-44s max|A - B| = %8.1e\n", label, diff);
+  assert(diff <= 1e-10 * scale);
+}
+
+/* Signature of the kernels that apply K rank-1 updates. */
+typedef qmckl_exit_code (*sm_updates_kernel)
+    (const qmckl_context, int64_t, int64_t, int64_t,
+     const double*, const int64_t*, double, double*, double*);
+
+/* Run the three implementations of a K-updates kernel, with and without
+   padding of the leading dimension, and check the result against the fully
+   updated Slater matrix. */
+static void check_updates_kernel(const char* const label,
+                                 const sm_updates_kernel doc,
+                                 const sm_updates_kernel hpc,
+                                 const sm_updates_kernel pub,
+                                 const double* const Slater,
+                                 const double* const Slater_inv,
+                                 const int64_t n, const int64_t K,
+                                 const double* const Updates,
+                                 const int64_t* const Updates_index,
+                                 const double det_in, const double det_out) {
+  qmckl_exit_code rc;
+  for (int iv = 0; iv < 2; iv++) {
+    const int64_t LDS = (iv == 0) ? n : padded_lds(n);
+    const int64_t len = n*LDS;
+    const double pad = 1234.5;
+    double A_doc[len], A_hpc[len], A_pub[len];
+    double det_doc = det_in, det_hpc = det_in, det_pub = det_in;
+
+    printf(" %s, LDS = %3ld\n", label, (long) LDS);
+    padded_copy(A_doc, LDS, Slater_inv, n, n, pad);
+    memcpy(A_hpc, A_doc, len*sizeof(double));
+    memcpy(A_pub, A_doc, len*sizeof(double));
+
+    rc = (*doc)(context, LDS, n, K, Updates, Updates_index, breakdown, A_doc, &det_doc);
+    assert(rc == QMCKL_SUCCESS);
+    rc = (*hpc)(context, LDS, n, K, Updates, Updates_index, breakdown, A_hpc, &det_hpc);
+    assert(rc == QMCKL_SUCCESS);
+    rc = (*pub)(context, LDS, n, K, Updates, Updates_index, breakdown, A_pub, &det_pub);
+    assert(rc == QMCKL_SUCCESS);
+
+    check_determinant("default kernel", det_doc, det_out);
+    check_determinant("HPC kernel", det_hpc, det_out);
+    check_determinant("public function", det_pub, det_out);
+    check_residual("default kernel", residual(Slater, n, A_doc, LDS, n));
+    check_residual("HPC kernel", residual(Slater, n, A_hpc, LDS, n));
+    check_residual("public function", residual(Slater, n, A_pub, LDS, n));
+    assert(padding_intact(A_doc, LDS, n, pad));
+    assert(padding_intact(A_hpc, LDS, n, pad));
+    assert(padding_intact(A_pub, LDS, n, pad));
+    check_close("HPC kernel - default kernel", A_hpc, A_doc, len);
+    check_close("public function - default kernel", A_pub, A_doc, len);
+  }
+}
+
+/* Signature of the Woodbury kernels. */
+typedef qmckl_exit_code (*woodbury_kernel)
+    (const qmckl_context, int64_t, int64_t,
+     const double*, const int64_t*, double, double*, double*);
+
+/* Same as check_updates_kernel, for the 2x2 and 3x3 Woodbury kernels. */
+static void check_woodbury_kernel(const char* const label,
+                                  const woodbury_kernel doc,
+                                  const woodbury_kernel hpc,
+                                  const woodbury_kernel pub,
+                                  const double* const Slater,
+                                  const double* const Slater_inv,
+                                  const int64_t n, const int64_t K,
+                                  const double* const Updates,
+                                  const int64_t* const Updates_index,
+                                  const double det_in, const double det_out) {
+  qmckl_exit_code rc;
+  assert(K == 2 || K == 3);
+  for (int iv = 0; iv < 2; iv++) {
+    const int64_t LDS = (iv == 0) ? n : padded_lds(n);
+    const int64_t len = n*LDS;
+    const double pad = 1234.5;
+    double A_doc[len], A_hpc[len], A_pub[len];
+    double det_doc = det_in, det_hpc = det_in, det_pub = det_in;
+
+    printf(" %s, LDS = %3ld\n", label, (long) LDS);
+    padded_copy(A_doc, LDS, Slater_inv, n, n, pad);
+    memcpy(A_hpc, A_doc, len*sizeof(double));
+    memcpy(A_pub, A_doc, len*sizeof(double));
+
+    rc = (*doc)(context, LDS, n, Updates, Updates_index, breakdown, A_doc, &det_doc);
+    assert(rc == QMCKL_SUCCESS);
+    rc = (*hpc)(context, LDS, n, Updates, Updates_index, breakdown, A_hpc, &det_hpc);
+    assert(rc == QMCKL_SUCCESS);
+    rc = (*pub)(context, LDS, n, Updates, Updates_index, breakdown, A_pub, &det_pub);
+    assert(rc == QMCKL_SUCCESS);
+
+    check_determinant("default kernel", det_doc, det_out);
+    check_determinant("HPC kernel", det_hpc, det_out);
+    check_determinant("public function", det_pub, det_out);
+    check_residual("default kernel", residual(Slater, n, A_doc, LDS, n));
+    check_residual("HPC kernel", residual(Slater, n, A_hpc, LDS, n));
+    check_residual("public function", residual(Slater, n, A_pub, LDS, n));
+    assert(padding_intact(A_doc, LDS, n, pad));
+    assert(padding_intact(A_hpc, LDS, n, pad));
+    assert(padding_intact(A_pub, LDS, n, pad));
+    check_close("HPC kernel - default kernel", A_hpc, A_doc, len);
+    check_close("public function - default kernel", A_pub, A_doc, len);
+  }
+}
+
+/* Build the Slater matrix I + sum_k e_{m_k} u_k^T and the identity in a
+   column-major n x n buffer. */
+static void identity_cycle(double* Slater, double* Slater_inv, const int64_t n,
+                           const int64_t K, const double* Updates,
+                           const int64_t* Updates_index) {
+  for (int64_t j = 0; j < n; j++) {
+    for (int64_t i = 0; i < n; i++) {
+      const double x = (i == j) ? 1.0 : 0.0;
+      Slater[i + j*n] = x;
+      Slater_inv[i + j*n] = x;
+    }
+  }
+  apply_updates(Slater, n, n, K, Updates, Updates_index);
+}
+
+  #+end_src
+
+  #+begin_src c :comments link :tangle (eval c_test) :noweb yes :exports none
+int main() {
+  context = qmckl_context_create();
+  qmckl_exit_code rc;
+  #+end_src
+
+* Naïve Sherman-Morrison
+
+** ~qmckl_sm_naive~
+   :PROPERTIES:
+   :Name:     qmckl_sm_naive
+   :CRetType: qmckl_exit_code
+   :FRetType: qmckl_exit_code
+   :END:
+
+*** Introduction
+    ~qmckl_sm_naive~ applies the $K$ rank-1 updates one after the other, in the
+    order in which they are given, with the Sherman-Morrison formula. For the
+    update $k$ it computes the column $c = S^{-1} e_{m_k}$, the denominator
+
+    \[
+    d_k = 1 + u_k^T c,
+    \]
+
+    and the projection of the other columns on the update,
+    $t_j = u_k^T S^{-1} e_j$, and replaces the inverse by
+
+    \[
+    S^{-1} \leftarrow S^{-1} - \frac{1}{d_k} c \, t^T .
+    \]
+
+    Only the column $m_k$ of the inverse is used and it is modified last, so
+    that the other columns are updated with its original value; the update
+    therefore costs two passes over the matrix.
+
+    When $|d_k| < \beta$ the update is rejected and the kernel returns
+    ~QMCKL_FAILURE~, leaving the inverse unchanged. If ~determinant~ is passed
+    it is multiplied by the $d_k$ of the accepted updates.
+
+*** API
+    #+NAME: qmckl_sm_naive_args
+    | Variable        | Type                    | In/Out | Description                                       |
+    |-----------------+-------------------------+--------+---------------------------------------------------|
+    | ~context~       | ~qmckl_context~         | in     | Global state                                      |
+    | ~LDS~           | ~int64_t~               | in     | Leading dimension of ~Slater_inv~                 |
+    | ~Dim~           | ~int64_t~               | in     | Dimension of the Slater matrix                    |
+    | ~N_updates~     | ~int64_t~               | in     | Number of rank-1 updates                          |
+    | ~Updates~       | ~double[N_updates*Dim]~ | in     | Array containing the updates                      |
+    | ~Updates_index~ | ~int64_t[N_updates]~    | in     | Array containing the updated rows (1-based)       |
+    | ~breakdown~     | ~double~                | in     | Break-down parameter                              |
+    | ~Slater_inv~    | ~double[Dim*LDS]~       | inout  | Array containing the inverse Slater matrix        |
+    | ~determinant~   | ~double~                | inout  | Determinant of the Slater matrix, or ~NULL~       |
+
+*** Requirements
+    - ~context~ is not ~QMCKL_NULL_CONTEXT~
+    - ~LDS >= Dim~
+    - ~Dim >= 1~
+    - ~N_updates >= 1~
+    - ~Updates~ is allocated with at least $N_\text{updates} \times
+      \mathrm{Dim}$ elements
+    - ~Updates_index~ is allocated with at least $N_\text{updates}$ elements,
+      and each element is in $[1, \mathrm{Dim}]$
+    - ~breakdown~ is a small positive number, $0 < \beta \ll 1$
+    - ~Slater_inv~ is allocated with at least $\mathrm{Dim} \times
+      \mathrm{LDS}$ elements
+    - ~determinant~ is a valid pointer or ~NULL~
+
+*** Pedagogical kernel source (in Fortran)
+    The following source code is intended to illustrate how the kernel works.
+    It is numerically correct but it is not written for performance, and it
+    should not be used in real workloads: the HPC version below is the one
+    selected when QMCkl is configured with ~--enable-hpc~.
+
+    #+begin_src f90 :tangle (eval f) :comment org :exports none
+integer function qmckl_sm_naive_doc_f(context, lds, dim, nupdates, upds, &
+                                      updates_index, breakdown, s_inv, &
+                                      determinant) result(info)
+  use qmckl_constants
+  implicit none
+  integer*8 , intent(in)    :: context
+  integer*8 , intent(in)    :: lds, dim, nupdates
+  real*8    , intent(in)    :: upds(dim, nupdates)
+  integer*8 , intent(in)    :: updates_index(nupdates)
+  real*8    , intent(in)    :: breakdown
+  real*8    , intent(inout) :: s_inv(lds, dim)
+  real*8    , intent(inout) :: determinant
+
+  real*8    , dimension(dim,dim) :: Inverse
+  real*8    , dimension(dim)     :: c, t
+  real*8                         :: d, id
+  integer*8                      :: i, j, k, m
+
+  info = QMCKL_FAILURE
+
+  if (context == QMCKL_NULL_CONTEXT) then
+    info = QMCKL_INVALID_CONTEXT
+    return
+  endif
+
+  ! The C array is a Fortran (lds,dim) array: copy the leading dim x dim
+  ! block, leaving the padding of the columns untouched.
+  Inverse(:,:) = s_inv(1:dim, 1:dim)
+
+  do k = 1, nupdates
+
+    ! c = S^{-1} e_m is the column m of the inverse
+    m = updates_index(k)
+    c(:) = Inverse(:, m)
+
+    ! Break-down test on the denominator d = 1 + u^T c
+    d = 1.0d0 + dot_product(upds(:,k), c)
+    if (abs(d) < breakdown) return
+    id = 1.0d0 / d
+
+    determinant = determinant * d
+
+    ! t = u^T S^{-1} is a row vector
+    t(:) = matmul(upds(:,k), Inverse)
+
+    ! S^{-1} = S^{-1} - c t^T / d
+    do j = 1, dim
+      do i = 1, dim
+        Inverse(i,j) = Inverse(i,j) - c(i) * t(j) * id
+      end do
+    end do
+
+  end do
+
+  s_inv(1:dim, 1:dim) = Inverse
+
+  info = QMCKL_SUCCESS
+
+end function qmckl_sm_naive_doc_f
+    #+end_src
+
+**** C interface (not directly exposed)
+     The Fortran function ~qmckl_sm_naive_doc~ makes sure that the pedagogical
+     kernel ~qmckl_sm_naive_doc_f~ can be called from C using the
+     ~ISO_C_BINDING~. It is used when QMCkl is built without ~--enable-hpc~.
+
+    #+CALL: generate_c_interface(table=qmckl_sm_naive_args,rettyp="qmckl_exit_code",fname="qmckl_sm_naive_doc")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval f) :comments org :exports none
+integer(c_int32_t) function qmckl_sm_naive_doc &
+    (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+    bind(C) result(info)
+
+  use qmckl_constants
+  implicit none
+
+  integer (qmckl_context), intent(in)  , value :: context
+  integer (c_int64_t) , intent(in)  , value :: LDS
+  integer (c_int64_t) , intent(in)  , value :: Dim
+  integer (c_int64_t) , intent(in)  , value :: N_updates
+  real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+  integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+  real    (c_double ) , intent(in)  , value :: breakdown
+  real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+  real    (c_double ) , intent(inout)        :: determinant
+
+  integer(c_int32_t), external :: qmckl_sm_naive_doc_f
+  info = qmckl_sm_naive_doc_f &
+         (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant)
+
+end function qmckl_sm_naive_doc
+    #+end_src
+
+*** C headers (exposed in qmckl.h)
+    #+CALL: generate_c_header(table=qmckl_sm_naive_args,rettyp="qmckl_exit_code",fname="qmckl_sm_naive")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_func) :comments org
+qmckl_exit_code qmckl_sm_naive (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    The two implementations are declared in a private header, so that the
+    tests can call them explicitly and compare them.
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_naive_args,rettyp="qmckl_exit_code",fname="qmckl_sm_naive_doc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_naive_doc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_naive_args,rettyp="qmckl_exit_code",fname="qmckl_sm_naive_hpc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_naive_hpc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+*** C sources
+    The code shared by all the kernels of this module.
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+#include <stdint.h>
+#include <stdbool.h>
+#include <math.h>
+#include <assert.h>
+
+#ifdef HAVE_CONFIG_H
+  #include "config.h"
+#endif
+
+/* Detected by configure; empty when the compiler has no such pragma */
+#ifndef IVDEP
+  #define IVDEP
+#endif
+
+#include "qmckl.h"
+#include "qmckl_sherman_morrison_woodbury_private_func.h"
+
+/* Arguments shared by all the kernels. The codes of the argument errors
+   depend on the signature, so they are passed by the caller. */
+static qmckl_exit_code
+qmckl_sm_check_args(const qmckl_context context, const char* const fname,
+                    const int64_t LDS, const int64_t Dim, const int64_t K,
+                    const double* Updates, const int64_t* Updates_index,
+                    const double breakdown, const double* Slater_inv,
+                    const qmckl_exit_code arg_updates,
+                    const qmckl_exit_code arg_index,
+                    const qmckl_exit_code arg_breakdown,
+                    const qmckl_exit_code arg_inv) {
+
+  if (Dim < 1) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_3, fname, "Dim < 1");
+  }
+  if (LDS < Dim) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_2, fname, "LDS < Dim");
+  }
+  if (!(breakdown > 0.0)) {
+    return qmckl_failwith(context, arg_breakdown, fname, "breakdown <= 0");
+  }
+  if (Updates == NULL) {
+    return qmckl_failwith(context, arg_updates, fname, "Updates is NULL");
+  }
+  if (Updates_index == NULL) {
+    return qmckl_failwith(context, arg_index, fname, "Updates_index is NULL");
+  }
+  if (Slater_inv == NULL) {
+    return qmckl_failwith(context, arg_inv, fname, "Slater_inv is NULL");
+  }
+  for (int64_t k = 0; k < K; k++) {
+    if (Updates_index[k] < 1 || Updates_index[k] > Dim) {
+      return qmckl_failwith(context, arg_index, fname,
+                            "Updates_index out of range");
+    }
+  }
+  return QMCKL_SUCCESS;
+}
+    #+end_src
+
+    ~qmckl_sm_naive_hpc~ is the high-performance variation of
+    ~qmckl_sm_naive~, written in C. The inner loops run over the leading
+    dimension of the arrays, so that every access is contiguous and can be
+    vectorised, and the column $m$ of the inverse is kept in place and updated
+    last.
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_sm_naive_hpc(
+    const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* restrict Updates,
+    const int64_t* restrict Updates_index,
+    const double breakdown,
+    double* restrict Slater_inv,
+    double* restrict determinant) {
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_sm_naive_hpc", NULL);
+  }
+
+  for (int64_t k = 0; k < N_updates; k++) {
+
+    const int64_t m = Updates_index[k] - 1;
+    const double* const u = &(Updates[k*Dim]);
+    double* const col_m = &(Slater_inv[m*LDS]);
+
+    /* Denominator d = 1 + u^T S^{-1} e_m */
+    double d = 1.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      d += u[i] * col_m[i];
+    }
+    if (fabs(d) < breakdown) {
+      return qmckl_failwith(context, QMCKL_FAILURE, "qmckl_sm_naive_hpc",
+                            "Break-down: |1 + u^T S^-1 e_m| < breakdown");
+    }
+    const double id = 1.0 / d;
+    *determinant *= d;
+
+    /* S^{-1} <- S^{-1} - (S^{-1} e_m) (u^T S^{-1}) / d, one column at a
+       time: t_j = u^T S^{-1} e_j, and column m is updated last because the
+       other columns need its original value. */
+    for (int64_t j = 0; j < Dim; j++) {
+      if (j == m) continue;
+      double* const col_j = &(Slater_inv[j*LDS]);
+      double t = 0.0;
+      IVDEP
+      for (int64_t i = 0; i < Dim; i++) {
+        t += u[i] * col_j[i];
+      }
+      const double s = t * id;
+      IVDEP
+      for (int64_t i = 0; i < Dim; i++) {
+        col_j[i] -= s * col_m[i];
+      }
+    }
+
+    /* Column m: S^{-1} e_m <- (1 - t_m / d) S^{-1} e_m */
+    double t = 0.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      t += u[i] * col_m[i];
+    }
+    const double s = 1.0 - t * id;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      col_m[i] *= s;
+    }
+  }
+
+  return QMCKL_SUCCESS;
+}
+    #+end_src
+
+    ~qmckl_sm_naive~ checks the arguments and calls the implementation selected
+    at configure time, with the default kernel or with the HPC kernel.
+
+    #+begin_src c :tangle (eval c) :comments org :noweb yes :exports none
+qmckl_exit_code qmckl_sm_naive(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* Updates,
+    const int64_t* Updates_index,
+    const double breakdown,
+    double* Slater_inv,
+    double* determinant) {
+
+  qmckl_exit_code rc;
+  double det_unused = 1.0;
+  double* const det = (determinant == NULL) ? &det_unused : determinant;
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT, "qmckl_sm_naive",
+                          NULL);
+  }
+  if (N_updates < 1) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_4, "qmckl_sm_naive",
+                          "N_updates < 1");
+  }
+  rc = qmckl_sm_check_args(context, "qmckl_sm_naive", LDS, Dim, N_updates,
+                           Updates, Updates_index, breakdown, Slater_inv,
+                           QMCKL_INVALID_ARG_5, QMCKL_INVALID_ARG_6,
+                           QMCKL_INVALID_ARG_7, QMCKL_INVALID_ARG_8);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+#ifdef HAVE_HPC
+  return qmckl_sm_naive_hpc(context, LDS, Dim, N_updates, Updates,
+                             Updates_index, breakdown, Slater_inv, det);
+#else
+  return qmckl_sm_naive_doc(context, LDS, Dim, N_updates, Updates,
+                             Updates_index, breakdown, Slater_inv, det);
+#endif
+}
+    #+end_src
+
+*** Fortran interface (exposed in qmckl_f.F90)
+    #+CALL: generate_f_interface(table=qmckl_sm_naive_args,rettyp="qmckl_exit_code",fname="qmckl_sm_naive")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval fh_func) :comments org :exports none
+interface
+  integer (qmckl_exit_code) function qmckl_sm_naive &
+      (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+      bind(C)
+    use qmckl_constants
+    import
+    implicit none
+
+    integer (qmckl_context), intent(in)  , value :: context
+    integer (c_int64_t) , intent(in)  , value :: LDS
+    integer (c_int64_t) , intent(in)  , value :: Dim
+    integer (c_int64_t) , intent(in)  , value :: N_updates
+    real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+    integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+    real    (c_double ) , intent(in)  , value :: breakdown
+    real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+    real    (c_double ) , intent(inout)        :: determinant
+
+  end function qmckl_sm_naive
+end interface
+    #+end_src
+
+*** Performance
+    This kernel is the fastest one when there is a single update in the
+    cycle: it costs two passes over the inverse, and splitting cannot help
+    when the update itself makes the intermediate matrix singular. It is
+    superseded by ~qmckl_sm_splitting~ as soon as several updates are applied
+    and break-downs are likely.
+
+*** Test :noexport:
+    #+begin_src c :tangle (eval c_test) :exports none
+printf("qmckl_sm_naive\n");
+
+/* One rank-1 update, on row 21 */
+check_updates_kernel("row 21", qmckl_sm_naive_doc, qmckl_sm_naive_hpc,
+                     qmckl_sm_naive, Slater1, Slater_inv1, Dim, 1,
+                     Updates1, Updates_index1, 3.407025646103221e-10,
+                     -4.120398385068217e-10);
+
+/* Two rank-1 updates in the given order, on rows 20 and 21 */
+check_updates_kernel("rows 20 and 21", qmckl_sm_naive_doc, qmckl_sm_naive_hpc,
+                     qmckl_sm_naive, Slater2, Slater_inv2, Dim, 2, Updates2,
+                     Updates_index2, -1.4432116661319376e-11,
+                     2.367058141251457e-10);
+
+/* The three updates of the last data set cannot be applied one after the
+   other: the first one makes the inverse singular, and the kernel rejects it
+   without touching the inverse. */
+{
+  const int64_t len = Dim*Dim;
+  double A[len], A_before[len];
+  double det = -1.23743195512859e-9;
+
+  padded_copy(A, Dim, Slater_inv3, Dim, Dim, 0.0);
+  memcpy(A_before, A, len*sizeof(double));
+  rc = qmckl_sm_naive(context, Dim, Dim, 3, Updates3, Updates_index3,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_FAILURE);
+  assert(det == -1.23743195512859e-9);
+  assert(memcmp(A, A_before, len*sizeof(double)) == 0);
+  printf("  %-44s rejected, inverse unchanged\n", "rows 12, 13 and 21");
+}
+
+/* The determinant is optional */
+{
+  const int64_t len = Dim*Dim;
+  double A[len];
+  padded_copy(A, Dim, Slater_inv1, Dim, Dim, 0.0);
+  rc = qmckl_sm_naive(context, Dim, Dim, 1, Updates1, Updates_index1,
+                      breakdown, A, NULL);
+  assert(rc == QMCKL_SUCCESS);
+  check_residual("determinant not passed", residual(Slater1, Dim, A, Dim, Dim));
+  printf("  %-44s ok\n", "determinant not passed");
+}
+
+/* Argument checks */
+{
+  const int64_t len = Dim*Dim;
+  double A[len];
+  double det = 1.0;
+  const int64_t bad_index[1] = {Dim + 1};
+  padded_copy(A, Dim, Slater_inv1, Dim, Dim, 0.0);
+
+  rc = qmckl_sm_naive(QMCKL_NULL_CONTEXT, Dim, Dim, 1, Updates1,
+                      Updates_index1, breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_CONTEXT);
+  rc = qmckl_sm_naive(context, Dim - 1, Dim, 1, Updates1, Updates_index1,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_2);
+  rc = qmckl_sm_naive(context, Dim, 0, 1, Updates1, Updates_index1,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_3);
+  rc = qmckl_sm_naive(context, Dim, Dim, 0, Updates1, Updates_index1,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_4);
+  rc = qmckl_sm_naive(context, Dim, Dim, 1, NULL, Updates_index1,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_5);
+  rc = qmckl_sm_naive(context, Dim, Dim, 1, Updates1, bad_index,
+                      breakdown, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_6);
+  rc = qmckl_sm_naive(context, Dim, Dim, 1, Updates1, Updates_index1,
+                      -1.0, A, &det);
+  assert(rc == QMCKL_INVALID_ARG_7);
+  rc = qmckl_sm_naive(context, Dim, Dim, 1, Updates1, Updates_index1,
+                      breakdown, NULL, &det);
+  assert(rc == QMCKL_INVALID_ARG_8);
+  printf("  argument checks                                ok\n");
+}
+    #+end_src
+
+* Sherman-Morrison with Slagel splitting
+
+** ~qmckl_sm_splitting_core~
+   :PROPERTIES:
+   :Name:     qmckl_sm_splitting_core
+   :CRetType: qmckl_exit_code
+   :FRetType: qmckl_exit_code
+   :END:
+
+*** Introduction
+    ~qmckl_sm_splitting_core~ is the non-recursive part of
+    ~qmckl_sm_splitting~. It applies the updates one after the other, and when
+    the denominator $d_k$ of an update is smaller than the break-down
+    parameter it splits the update in two halves: one half is applied
+    immediately, and the other half is returned in a queue.
+
+    Halving the update doubles the denominator of that half, because the
+    denominator is $1 + u^T S^{-1} e_m$: if $1 + u^T S^{-1} e_m$ is close to
+    zero, $1 + \frac{1}{2} u^T S^{-1} e_m$ is close to $1/2$. The first half is
+    then applied safely, and the second half is applied later, when the
+    previous halves have changed the inverse.
+
+    The kernel does not recurse. On return, ~later~ holds the number of updates
+    that were split, ~later_updates~ contains the $K$ vectors of length ~Dim~
+    of the second halves, and ~later_index~ contains their rows. It is up to
+    the caller to apply them, which is what ~qmckl_sm_splitting~ does.
+
+    If ~determinant~ is passed, it is multiplied by the denominators of the
+    updates that were applied, including the halves.
+
+*** API
+    #+NAME: qmckl_sm_splitting_core_args
+    | Variable        | Type                    | In/Out | Description                                     |
+    |-----------------+-------------------------+--------+-------------------------------------------------|
+    | ~context~       | ~qmckl_context~         | in     | Global state                                    |
+    | ~LDS~           | ~int64_t~               | in     | Leading dimension of ~Slater_inv~               |
+    | ~Dim~           | ~int64_t~               | in     | Dimension of the Slater matrix                  |
+    | ~N_updates~     | ~int64_t~               | in     | Number of rank-1 updates                        |
+    | ~Updates~       | ~double[N_updates*Dim]~ | in     | Array containing the updates                    |
+    | ~Updates_index~ | ~int64_t[N_updates]~    | in     | Array containing the updated rows (1-based)     |
+    | ~breakdown~     | ~double~                | in     | Break-down parameter                            |
+    | ~Slater_inv~    | ~double[Dim*LDS]~       | inout  | Array containing the inverse Slater matrix      |
+    | ~later_updates~ | ~double[N_updates*Dim]~ | inout  | Array containing the second halves              |
+    | ~later_index~   | ~int64_t[N_updates]~    | inout  | Array containing the rows of the second halves   |
+    | ~later~         | ~int64_t~               | inout  | Number of updates that were split               |
+    | ~determinant~   | ~double~                | inout  | Determinant of the Slater matrix, or ~NULL~     |
+
+*** Requirements
+    - the same as for ~qmckl_sm_naive~
+    - ~later_updates~ is allocated with at least $N_\text{updates} \times
+      \mathrm{Dim}$ elements
+    - ~later_index~ is allocated with at least $N_\text{updates}$ elements
+    - ~later~ points to an integer, set to zero on entry
+    - ~0 < breakdown < 1/2~, so that a split always resolves a break-down
+
+    A single call splits at most one update per incoming update, so a queue of
+    $N_\text{updates}$ entries is always sufficient.
+
+*** Pedagogical kernel source (in Fortran)
+    #+begin_src f90 :tangle (eval f) :comment org :exports none
+integer function qmckl_sm_splitting_core_doc_f(context, lds, dim, nupdates, &
+        upds, updates_index, breakdown, s_inv, later_upds, later_index, &
+        later, determinant) result(info)
+  use qmckl_constants
+  implicit none
+  integer*8 , intent(in)    :: context
+  integer*8 , intent(in)    :: lds, dim, nupdates
+  real*8    , intent(in)    :: upds(dim, nupdates)
+  integer*8 , intent(in)    :: updates_index(nupdates)
+  real*8    , intent(in)    :: breakdown
+  real*8    , intent(inout) :: s_inv(lds, dim)
+  real*8    , intent(inout) :: later_upds(dim, nupdates)
+  integer*8 , intent(inout) :: later_index(nupdates)
+  integer*8 , intent(inout) :: later
+  real*8    , intent(inout) :: determinant
+
+  real*8    , dimension(dim,dim) :: Inverse
+  real*8    , dimension(dim)     :: c, t, u
+  real*8                         :: d, id
+  integer*8                      :: i, j, k, m
+
+  info = QMCKL_FAILURE
+
+  if (context == QMCKL_NULL_CONTEXT) then
+    info = QMCKL_INVALID_CONTEXT
+    return
+  endif
+
+  Inverse(:,:) = s_inv(1:dim, 1:dim)
+
+  do k = 1, nupdates
+
+    m = updates_index(k)
+    c(:) = Inverse(:, m)
+    u(:) = upds(:,k)
+
+    d = 1.0d0 + dot_product(u, c)
+    if (abs(d) < breakdown) then
+      ! Split the update in two halves: the first one is applied below, the
+      ! second one is put in the queue.
+      u(:) = 0.5d0 * u(:)
+      later = later + 1
+      later_upds(:, later) = u(:)
+      later_index(later) = m
+      d = 1.0d0 + dot_product(u, c)
+      ! Cannot happen when 0 < breakdown < 1/2, but a split that does not
+      ! resolve the break-down must not loop forever.
+      if (abs(d) < breakdown) return
+    end if
+    id = 1.0d0 / d
+
+    determinant = determinant * d
+
+    t(:) = matmul(u, Inverse)
+
+    do j = 1, dim
+      do i = 1, dim
+        Inverse(i,j) = Inverse(i,j) - c(i) * t(j) * id
+      end do
+    end do
+
+  end do
+
+  s_inv(1:dim, 1:dim) = Inverse
+
+  info = QMCKL_SUCCESS
+
+end function qmckl_sm_splitting_core_doc_f
+    #+end_src
+
+**** C interface (not directly exposed)
+    #+CALL: generate_c_interface(table=qmckl_sm_splitting_core_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_core_doc")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval f) :comments org :exports none
+integer(c_int32_t) function qmckl_sm_splitting_core_doc &
+    (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, later_updates, later_index, later, determinant) &
+    bind(C) result(info)
+
+  use qmckl_constants
+  implicit none
+
+  integer (qmckl_context), intent(in)  , value :: context
+  integer (c_int64_t) , intent(in)  , value :: LDS
+  integer (c_int64_t) , intent(in)  , value :: Dim
+  integer (c_int64_t) , intent(in)  , value :: N_updates
+  real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+  integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+  real    (c_double ) , intent(in)  , value :: breakdown
+  real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+  real    (c_double ) , intent(inout)        :: later_updates(N_updates*Dim)
+  integer (c_int64_t) , intent(inout)        :: later_index(N_updates)
+  integer (c_int64_t) , intent(inout)        :: later
+  real    (c_double ) , intent(inout)        :: determinant
+
+  integer(c_int32_t), external :: qmckl_sm_splitting_core_doc_f
+  info = qmckl_sm_splitting_core_doc_f &
+         (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, &
+          Slater_inv, later_updates, later_index, later, determinant)
+
+end function qmckl_sm_splitting_core_doc
+    #+end_src
+
+*** C headers (exposed in qmckl.h)
+    #+CALL: generate_c_header(table=qmckl_sm_splitting_core_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_core")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_func) :comments org
+qmckl_exit_code qmckl_sm_splitting_core (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* later_updates,
+      int64_t* later_index,
+      int64_t* later,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_splitting_core_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_core_doc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_core_doc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* later_updates,
+      int64_t* later_index,
+      int64_t* later,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_splitting_core_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_core_hpc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_core_hpc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* later_updates,
+      int64_t* later_index,
+      int64_t* later,
+      double* determinant ); 
+    #+end_src
+
+*** C sources
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_core_hpc(
+    const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* restrict Updates,
+    const int64_t* restrict Updates_index,
+    const double breakdown,
+    double* restrict Slater_inv,
+    double* restrict later_updates,
+    int64_t* restrict later_index,
+    int64_t* restrict later,
+    double* restrict determinant) {
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_sm_splitting_core_hpc", NULL);
+  }
+
+  for (int64_t k = 0; k < N_updates; k++) {
+
+    const int64_t m = Updates_index[k] - 1;
+    const double* const u = &(Updates[k*Dim]);
+    double* const col_m = &(Slater_inv[m*LDS]);
+
+    double uc = 0.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      uc += u[i] * col_m[i];
+    }
+
+    double d = 1.0 + uc;
+    double scale = 1.0;
+    if (fabs(d) < breakdown) {
+      /* Split the update: apply one half now and queue the other one */
+      scale = 0.5;
+      d = 1.0 + scale*uc;
+      if (fabs(d) < breakdown) {
+        return qmckl_failwith(context, QMCKL_FAILURE,
+                              "qmckl_sm_splitting_core_hpc",
+                              "Break-down: splitting does not resolve it");
+      }
+      for (int64_t i = 0; i < Dim; i++) {
+        later_updates[(*later)*Dim + i] = 0.5 * u[i];
+      }
+      later_index[*later] = Updates_index[k];
+      (*later)++;
+    }
+    const double id = 1.0 / d;
+    *determinant *= d;
+
+    /* S^{-1} <- S^{-1} - (S^{-1} e_m) (scale u^T S^{-1}) / d */
+    for (int64_t j = 0; j < Dim; j++) {
+      if (j == m) continue;
+      double* const col_j = &(Slater_inv[j*LDS]);
+      double t = 0.0;
+      IVDEP
+      for (int64_t i = 0; i < Dim; i++) {
+        t += u[i] * col_j[i];
+      }
+      const double s = scale * t * id;
+      IVDEP
+      for (int64_t i = 0; i < Dim; i++) {
+        col_j[i] -= s * col_m[i];
+      }
+    }
+
+    double t = 0.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      t += u[i] * col_m[i];
+    }
+    const double s = 1.0 - scale * t * id;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      col_m[i] *= s;
+    }
+  }
+
+  return QMCKL_SUCCESS;
+}
+    #+end_src
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_core(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* Updates,
+    const int64_t* Updates_index,
+    const double breakdown,
+    double* Slater_inv,
+    double* later_updates,
+    int64_t* later_index,
+    int64_t* later,
+    double* determinant) {
+
+  qmckl_exit_code rc;
+  double det_unused = 1.0;
+  double* const det = (determinant == NULL) ? &det_unused : determinant;
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_sm_splitting_core", NULL);
+  }
+  if (N_updates < 1) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_4,
+                          "qmckl_sm_splitting_core", "N_updates < 1");
+  }
+  if (later_updates == NULL) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_9,
+                          "qmckl_sm_splitting_core", "later_updates is NULL");
+  }
+  if (later_index == NULL) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_10,
+                          "qmckl_sm_splitting_core", "later_index is NULL");
+  }
+  if (later == NULL) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_11,
+                          "qmckl_sm_splitting_core", "later is NULL");
+  }
+  rc = qmckl_sm_check_args(context, "qmckl_sm_splitting_core", LDS, Dim,
+                           N_updates, Updates, Updates_index, breakdown,
+                           Slater_inv, QMCKL_INVALID_ARG_5,
+                           QMCKL_INVALID_ARG_6, QMCKL_INVALID_ARG_7,
+                           QMCKL_INVALID_ARG_8);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+#ifdef HAVE_HPC
+  return qmckl_sm_splitting_core_hpc(context, LDS, Dim, N_updates, Updates,
+                                     Updates_index, breakdown, Slater_inv,
+                                     later_updates, later_index, later, det);
+#else
+  return qmckl_sm_splitting_core_doc(context, LDS, Dim, N_updates, Updates,
+                                     Updates_index, breakdown, Slater_inv,
+                                     later_updates, later_index, later, det);
+#endif
+}
+    #+end_src
+
+*** Fortran interface (exposed in qmckl_f.F90)
+    #+CALL: generate_f_interface(table=qmckl_sm_splitting_core_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_core")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval fh_func) :comments org :exports none
+interface
+  integer (qmckl_exit_code) function qmckl_sm_splitting_core &
+      (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, &
+       Slater_inv, later_updates, later_index, later, determinant) &
+      bind(C)
+    use qmckl_constants
+    import
+    implicit none
+
+    integer (qmckl_context), intent(in)  , value :: context
+    integer (c_int64_t) , intent(in)  , value :: LDS
+    integer (c_int64_t) , intent(in)  , value :: Dim
+    integer (c_int64_t) , intent(in)  , value :: N_updates
+    real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+    integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+    real    (c_double ) , intent(in)  , value :: breakdown
+    real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+    real    (c_double ) , intent(inout)        :: later_updates(N_updates*Dim)
+    integer (c_int64_t) , intent(inout)        :: later_index(N_updates)
+    integer (c_int64_t) , intent(inout)        :: later
+    real    (c_double ) , intent(inout)        :: determinant
+
+  end function qmckl_sm_splitting_core
+end interface
+    #+end_src
+
+*** Performance
+    This function is not meant to be called by a user directly: it is the
+    building block of ~qmckl_sm_splitting~, which applies the queued updates.
+    Its cost is that of ~qmckl_sm_naive~, plus one extra pass over the matrix
+    for each update that is split.
+
+*** Test :noexport:
+    #+begin_src c :tangle (eval c_test) :exports none
+printf("qmckl_sm_splitting_core\n");
+
+/* The first update of the last data set breaks down and is split once: the
+   kernel applies the first half and queues the second one. Applying the
+   queue completes the update. */
+{
+  typedef qmckl_exit_code (*core_kernel)
+      (const qmckl_context, int64_t, int64_t, int64_t, const double*,
+       const int64_t*, double, double*, double*, int64_t*, int64_t*, double*);
+  const core_kernel kernels[3] = {qmckl_sm_splitting_core_doc,
+                                  qmckl_sm_splitting_core_hpc,
+                                  qmckl_sm_splitting_core};
+  const char* const names[3] = {"default kernel", "HPC kernel",
+                                "public function"};
+  const int64_t LDS_PAD = padded_lds(Dim);
+  const int64_t len = Dim*LDS_PAD;
+
+  for (int ik = 0; ik < 3; ik++) {
+    double A[len], later_updates[3*Dim], later_updates2[3*Dim];
+    int64_t later_index[3], later_index2[3];
+    int64_t later = 0, later2 = 0;
+    double det = -1.23743195512859e-9;
+
+    padded_copy(A, LDS_PAD, Slater_inv3, Dim, Dim, 0.0);
+    rc = (*kernels[ik])(context, LDS_PAD, Dim, 3, Updates3, Updates_index3,
+                        breakdown, A, later_updates, later_index, &later,
+                        &det);
+    assert(rc == QMCKL_SUCCESS);
+    assert(later == 1);
+    assert(later_index[0] == 12);
+
+    rc = (*kernels[ik])(context, LDS_PAD, Dim, later, later_updates,
+                        later_index, breakdown, A, later_updates2,
+                        later_index2, &later2, &det);
+    assert(rc == QMCKL_SUCCESS);
+    assert(later2 == 0);
+    check_determinant(names[ik], det, 1.602708950725074e-10);
+    check_residual(names[ik], residual(Slater3, Dim, A, LDS_PAD, Dim));
+    printf("  %-44s split once, queue applied\n", names[ik]);
+  }
+}
+    #+end_src
+
+** ~qmckl_sm_splitting~
+   :PROPERTIES:
+   :Name:     qmckl_sm_splitting
+   :CRetType: qmckl_exit_code
+   :FRetType: qmckl_exit_code
+   :END:
+
+*** Introduction
+    ~qmckl_sm_splitting~ applies the updates with
+    ~qmckl_sm_splitting_core~ and, when the queue is not empty, calls itself
+    again on the queued updates. Each split halves the update, so the
+    denominator of the queued half moves away from zero and the recursion
+    terminates; the kernel therefore succeeds whenever the fully updated Slater
+    matrix is invertible.
+
+    This is the replacement for ~qmckl_sm_naive~ when a cycle contains more
+    than one update: it never returns ~QMCKL_FAILURE~ for a break-down, and the
+    error it accumulates is the same as that of the naïve kernel (the
+    intermediate inverses are more accurate because the updates are smaller).
+
+    If ~determinant~ is passed, it is multiplied by the denominators of all the
+    applied updates, including the split halves, and ends up equal to the
+    ratio of the determinants of the updated and of the original matrix.
+
+*** API
+    #+NAME: qmckl_sm_splitting_args
+    | Variable        | Type                    | In/Out | Description                                     |
+    |-----------------+-------------------------+--------+-------------------------------------------------|
+    | ~context~       | ~qmckl_context~         | in     | Global state                                    |
+    | ~LDS~           | ~int64_t~               | in     | Leading dimension of ~Slater_inv~               |
+    | ~Dim~           | ~int64_t~               | in     | Dimension of the Slater matrix                  |
+    | ~N_updates~     | ~int64_t~               | in     | Number of rank-1 updates                        |
+    | ~Updates~       | ~double[N_updates*Dim]~ | in     | Array containing the updates                    |
+    | ~Updates_index~ | ~int64_t[N_updates]~    | in     | Array containing the updated rows (1-based)     |
+    | ~breakdown~     | ~double~                | in     | Break-down parameter                            |
+    | ~Slater_inv~    | ~double[Dim*LDS]~       | inout  | Array containing the inverse Slater matrix      |
+    | ~determinant~   | ~double~                | inout  | Determinant of the Slater matrix, or ~NULL~     |
+
+*** Requirements
+    - the same as for ~qmckl_sm_naive~
+    - ~0 < breakdown < 1/2~
+
+*** Pedagogical kernel source (in Fortran)
+    The recursion is written in Fortran, with the queue of the split updates
+    as an automatic array.
+
+    #+begin_src f90 :tangle (eval f) :comment org :exports none
+integer recursive function qmckl_sm_splitting_doc_f(context, lds, dim, &
+        nupdates, upds, updates_index, breakdown, s_inv, determinant) &
+        result(info)
+  use qmckl_constants
+  implicit none
+  integer*8 , intent(in)    :: context
+  integer*8 , intent(in)    :: lds, dim, nupdates
+  real*8    , intent(in)    :: upds(dim, nupdates)
+  integer*8 , intent(in)    :: updates_index(nupdates)
+  real*8    , intent(in)    :: breakdown
+  real*8    , intent(inout) :: s_inv(lds, dim)
+  real*8    , intent(inout) :: determinant
+
+  real*8    , dimension(dim, nupdates) :: later_upds
+  integer*8 , dimension(nupdates)      :: later_index
+  integer*8                            :: later
+
+  integer(c_int32_t), external :: qmckl_sm_splitting_core_doc_f
+
+  info = QMCKL_FAILURE
+
+  if (context == QMCKL_NULL_CONTEXT) then
+    info = QMCKL_INVALID_CONTEXT
+    return
+  endif
+
+  later = 0
+  info = qmckl_sm_splitting_core_doc_f(context, lds, dim, nupdates, upds, &
+        updates_index, breakdown, s_inv, later_upds, later_index, later, &
+        determinant)
+  if (info /= QMCKL_SUCCESS) return
+
+  if (later > 0) then
+    info = qmckl_sm_splitting_doc_f(context, lds, dim, later, later_upds, &
+          later_index, breakdown, s_inv, determinant)
+  end if
+
+end function qmckl_sm_splitting_doc_f
+    #+end_src
+
+**** C interface (not directly exposed)
+    #+CALL: generate_c_interface(table=qmckl_sm_splitting_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_doc")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval f) :comments org :exports none
+integer(c_int32_t) function qmckl_sm_splitting_doc &
+    (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+    bind(C) result(info)
+
+  use qmckl_constants
+  implicit none
+
+  integer (qmckl_context), intent(in)  , value :: context
+  integer (c_int64_t) , intent(in)  , value :: LDS
+  integer (c_int64_t) , intent(in)  , value :: Dim
+  integer (c_int64_t) , intent(in)  , value :: N_updates
+  real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+  integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+  real    (c_double ) , intent(in)  , value :: breakdown
+  real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+  real    (c_double ) , intent(inout)        :: determinant
+
+  integer(c_int32_t), external :: qmckl_sm_splitting_doc_f
+  info = qmckl_sm_splitting_doc_f &
+         (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant)
+
+end function qmckl_sm_splitting_doc
+    #+end_src
+
+*** C headers (exposed in qmckl.h)
+    #+CALL: generate_c_header(table=qmckl_sm_splitting_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_func) :comments org
+qmckl_exit_code qmckl_sm_splitting (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_splitting_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_doc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_doc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_sm_splitting_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting_hpc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_hpc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const int64_t N_updates,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+*** C sources
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting_hpc(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* restrict Updates,
+    const int64_t* restrict Updates_index,
+    const double breakdown,
+    double* restrict Slater_inv,
+    double* restrict determinant) {
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_sm_splitting_hpc", NULL);
+  }
+
+  /* The queue never holds more than one entry per incoming update */
+  double later_updates[N_updates*Dim];
+  int64_t later_index[N_updates];
+  int64_t later = 0;
+
+  qmckl_exit_code rc = qmckl_sm_splitting_core_hpc(
+      context, LDS, Dim, N_updates, Updates, Updates_index, breakdown,
+      Slater_inv, later_updates, later_index, &later, determinant);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+  if (later > 0) {
+    rc = qmckl_sm_splitting_hpc(context, LDS, Dim, later, later_updates,
+                                later_index, breakdown, Slater_inv,
+                                determinant);
+  }
+  return rc;
+}
+    #+end_src
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_sm_splitting(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const int64_t N_updates,
+    const double* Updates,
+    const int64_t* Updates_index,
+    const double breakdown,
+    double* Slater_inv,
+    double* determinant) {
+
+  qmckl_exit_code rc;
+  double det_unused = 1.0;
+  double* const det = (determinant == NULL) ? &det_unused : determinant;
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_sm_splitting", NULL);
+  }
+  if (N_updates < 1) {
+    return qmckl_failwith(context, QMCKL_INVALID_ARG_4,
+                          "qmckl_sm_splitting", "N_updates < 1");
+  }
+  rc = qmckl_sm_check_args(context, "qmckl_sm_splitting", LDS, Dim, N_updates,
+                           Updates, Updates_index, breakdown, Slater_inv,
+                           QMCKL_INVALID_ARG_5, QMCKL_INVALID_ARG_6,
+                           QMCKL_INVALID_ARG_7, QMCKL_INVALID_ARG_8);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+#ifdef HAVE_HPC
+  return qmckl_sm_splitting_hpc(context, LDS, Dim, N_updates, Updates,
+                                Updates_index, breakdown, Slater_inv, det);
+#else
+  return qmckl_sm_splitting_doc(context, LDS, Dim, N_updates, Updates,
+                                Updates_index, breakdown, Slater_inv, det);
+#endif
+}
+    #+end_src
+
+*** Fortran interface (exposed in qmckl_f.F90)
+    #+CALL: generate_f_interface(table=qmckl_sm_splitting_args,rettyp="qmckl_exit_code",fname="qmckl_sm_splitting")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval fh_func) :comments org :exports none
+interface
+  integer (qmckl_exit_code) function qmckl_sm_splitting &
+      (context, LDS, Dim, N_updates, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+      bind(C)
+    use qmckl_constants
+    import
+    implicit none
+
+    integer (qmckl_context), intent(in)  , value :: context
+    integer (c_int64_t) , intent(in)  , value :: LDS
+    integer (c_int64_t) , intent(in)  , value :: Dim
+    integer (c_int64_t) , intent(in)  , value :: N_updates
+    real    (c_double ) , intent(in)          :: Updates(N_updates*Dim)
+    integer (c_int64_t) , intent(in)          :: Updates_index(N_updates)
+    real    (c_double ) , intent(in)  , value :: breakdown
+    real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+    real    (c_double ) , intent(inout)        :: determinant
+
+  end function qmckl_sm_splitting
+end interface
+    #+end_src
+
+*** Performance
+    This kernel is the one to use when a cycle contains several updates and
+    break-downs are likely. It is never slower than
+    ~qmckl_sm_splitting_core~ followed by a second pass over the queue, and it
+    converges to the same inverse as ~qmckl_sm_naive~ when no split occurs.
+
+*** Test :noexport:
+    #+begin_src c :tangle (eval c_test) :exports none
+printf("qmckl_sm_splitting\n");
+
+/* Three updates, no break-down */
+check_updates_kernel("rows 12, 13 and 21", qmckl_sm_splitting_doc,
+                     qmckl_sm_splitting_hpc, qmckl_sm_splitting, Slater3,
+                     Slater_inv3, Dim, 3, Updates3, Updates_index3,
+                     -1.23743195512859e-9, 1.602708950725074e-10);
+
+/* An update that breaks down when applied at once, and that the splitting
+   resolves: the Slater matrix is I + e_m u^T with 1 + u_m = 5e-4 < beta. */
+{
+  const int64_t n = 5;
+  const int64_t len = n*n;
+  double Slater[len], Slater_inv[len];
+  double Updates[n], A[len], A_before[len];
+  int64_t Updates_index[1] = {3};
+  double det;
+
+  for (int64_t i = 0; i < n; i++) {
+    Updates[i] = 0.3 - 0.1*i;
+  }
+  Updates[2] = -1.0 + 5e-4;
+  identity_cycle(Slater, Slater_inv, n, 1, Updates, Updates_index);
+
+  memcpy(A, Slater_inv, len*sizeof(double));
+  memcpy(A_before, Slater_inv, len*sizeof(double));
+  det = 1.0;
+  rc = qmckl_sm_naive(context, n, n, 1, Updates, Updates_index, breakdown, A, &det);
+  assert(rc == QMCKL_FAILURE);
+  assert(det == 1.0);
+  assert(memcmp(A, A_before, len*sizeof(double)) == 0);
+  printf("  %-44s rejected, inverse unchanged\n", "qmckl_sm_naive");
+
+  check_updates_kernel("break-down resolved by splitting",
+                       qmckl_sm_splitting_doc, qmckl_sm_splitting_hpc,
+                       qmckl_sm_splitting, Slater, Slater_inv, n, 1, Updates,
+                       Updates_index, 1.0, 5e-4);
+}
+    #+end_src
+
+* Woodbury 2x2
+
+** ~qmckl_woodbury_2x2~
+   :PROPERTIES:
+   :Name:     qmckl_woodbury_2x2
+   :CRetType: qmckl_exit_code
+   :FRetType: qmckl_exit_code
+   :END:
+
+*** Introduction
+    ~qmckl_woodbury_2x2~ applies two rank-1 updates at once with the Woodbury
+    identity. With $U = (e_{m_1}, e_{m_2})$ and
+    $V = (u_1, u_2)^T$,
+
+    \[
+    \left(S + U V\right)^{-1} = S^{-1} - S^{-1} U \,
+                                \left(1 + V S^{-1} U\right)^{-1} V S^{-1},
+    \]
+
+    where the only matrix to invert is the $2 \times 2$ matrix
+
+    \[
+    B = 1 + V S^{-1} U =
+    \begin{pmatrix}
+    1 + u_1^T c_1 & u_1^T c_2 \\
+    u_2^T c_1     & 1 + u_2^T c_2
+    \end{pmatrix},
+    \qquad c_k = S^{-1} e_{m_k}.
+    \]
+
+    The determinant of $B$ is computed with the explicit formula for a
+    $2 \times 2$ determinant, and so is its inverse, so the kernel never calls
+    LAPACK. The updates are then applied in a single pass over the matrix:
+
+    \[
+    S^{-1} \leftarrow S^{-1} - \left(c_1, c_2\right) B^{-1}
+    \begin{pmatrix} u_1^T S^{-1} \\ u_2^T S^{-1} \end{pmatrix}.
+    \]
+
+    When $|\det B| < \beta$ the updates are rejected and the kernel returns
+    ~QMCKL_FAILURE~, leaving the inverse unchanged.
+
+*** API
+    #+NAME: qmckl_woodbury_2x2_args
+    | Variable        | Type              | In/Out | Description                                     |
+    |-----------------+-------------------+--------+-------------------------------------------------|
+    | ~context~       | ~qmckl_context~   | in     | Global state                                    |
+    | ~LDS~           | ~int64_t~         | in     | Leading dimension of ~Slater_inv~               |
+    | ~Dim~           | ~int64_t~         | in     | Dimension of the Slater matrix                  |
+    | ~Updates~       | ~double[2*Dim]~   | in     | Array containing the two updates                |
+    | ~Updates_index~ | ~int64_t[2]~      | in     | Array containing the two updated rows (1-based) |
+    | ~breakdown~     | ~double~          | in     | Break-down parameter                            |
+    | ~Slater_inv~    | ~double[Dim*LDS]~ | inout  | Array containing the inverse Slater matrix      |
+    | ~determinant~   | ~double~          | inout  | Determinant of the Slater matrix, or ~NULL~     |
+
+*** Requirements
+    - ~context~ is not ~QMCKL_NULL_CONTEXT~
+    - ~LDS >= Dim~
+    - ~Dim >= 2~
+    - ~Updates~ is allocated with at least $2 \times \mathrm{Dim}$ elements
+    - ~Updates_index~ is allocated with at least 2 elements, each in
+      $[1, \mathrm{Dim}]$
+    - ~breakdown~ is a small positive number, $0 < \beta \ll 1$
+    - ~Slater_inv~ is allocated with at least $\mathrm{Dim} \times
+      \mathrm{LDS}$ elements
+    - ~determinant~ is a valid pointer or ~NULL~
+
+*** Pedagogical kernel source (in Fortran)
+    #+begin_src f90 :tangle (eval f) :comment org :exports none
+integer function qmckl_woodbury_2x2_doc_f(context, lds, dim, upds, &
+        updates_index, breakdown, s_inv, determinant) result(info)
+  use qmckl_constants
+  implicit none
+  integer*8 , intent(in)    :: context
+  integer*8 , intent(in)    :: lds, dim
+  real*8    , intent(in)    :: upds(dim, 2)
+  integer*8 , intent(in)    :: updates_index(2)
+  real*8    , intent(in)    :: breakdown
+  real*8    , intent(inout) :: s_inv(lds, dim)
+  real*8    , intent(inout) :: determinant
+
+  real*8    , dimension(dim,dim) :: Inverse
+  real*8    , dimension(dim)     :: c1, c2, t1, t2, e1, e2
+  real*8    , dimension(2,2)     :: B, Binv
+  real*8                         :: detB, idet
+  integer*8                      :: i, j, m1, m2
+
+  info = QMCKL_FAILURE
+
+  if (context == QMCKL_NULL_CONTEXT) then
+    info = QMCKL_INVALID_CONTEXT
+    return
+  endif
+
+  Inverse(:,:) = s_inv(1:dim, 1:dim)
+
+  ! C = S^{-1} U : the two columns of the inverse that are modified
+  m1 = updates_index(1)
+  m2 = updates_index(2)
+  c1(:) = Inverse(:, m1)
+  c2(:) = Inverse(:, m2)
+
+  ! B = 1 + V C, with V = (u_1, u_2)^T
+  B(1,1) = 1.0d0 + dot_product(upds(:,1), c1)
+  B(1,2) = dot_product(upds(:,1), c2)
+  B(2,1) = dot_product(upds(:,2), c1)
+  B(2,2) = 1.0d0 + dot_product(upds(:,2), c2)
+
+  ! Explicit determinant and inverse of B
+  detB = B(1,1)*B(2,2) - B(1,2)*B(2,1)
+  if (abs(detB) < breakdown) return
+  determinant = determinant * detB
+
+  idet = 1.0d0 / detB
+  Binv(1,1) =  B(2,2) * idet
+  Binv(1,2) = -B(1,2) * idet
+  Binv(2,1) = -B(2,1) * idet
+  Binv(2,2) =  B(1,1) * idet
+
+  ! E = B^{-1} V S^{-1}
+  t1(:) = matmul(upds(:,1), Inverse)
+  t2(:) = matmul(upds(:,2), Inverse)
+  e1(:) = Binv(1,1) * t1(:) + Binv(1,2) * t2(:)
+  e2(:) = Binv(2,1) * t1(:) + Binv(2,2) * t2(:)
+
+  ! S^{-1} = S^{-1} - C E
+  do j = 1, dim
+    do i = 1, dim
+      Inverse(i,j) = Inverse(i,j) - c1(i) * e1(j) - c2(i) * e2(j)
+    end do
+  end do
+
+  s_inv(1:dim, 1:dim) = Inverse
+
+  info = QMCKL_SUCCESS
+
+end function qmckl_woodbury_2x2_doc_f
+    #+end_src
+
+**** C interface (not directly exposed)
+    #+CALL: generate_c_interface(table=qmckl_woodbury_2x2_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_2x2_doc")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval f) :comments org :exports none
+integer(c_int32_t) function qmckl_woodbury_2x2_doc &
+    (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+    bind(C) result(info)
+
+  use qmckl_constants
+  implicit none
+
+  integer (qmckl_context), intent(in)  , value :: context
+  integer (c_int64_t) , intent(in)  , value :: LDS
+  integer (c_int64_t) , intent(in)  , value :: Dim
+  real    (c_double ) , intent(in)          :: Updates(2*Dim)
+  integer (c_int64_t) , intent(in)          :: Updates_index(2)
+  real    (c_double ) , intent(in)  , value :: breakdown
+  real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+  real    (c_double ) , intent(inout)        :: determinant
+
+  integer(c_int32_t), external :: qmckl_woodbury_2x2_doc_f
+  info = qmckl_woodbury_2x2_doc_f &
+         (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant)
+
+end function qmckl_woodbury_2x2_doc
+    #+end_src
+
+*** C headers (exposed in qmckl.h)
+    #+CALL: generate_c_header(table=qmckl_woodbury_2x2_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_2x2")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_func) :comments org
+qmckl_exit_code qmckl_woodbury_2x2 (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_woodbury_2x2_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_2x2_doc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_2x2_doc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_woodbury_2x2_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_2x2_hpc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_2x2_hpc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+*** C sources
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_2x2_hpc(
+    const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const double* restrict Updates,
+    const int64_t* restrict Updates_index,
+    const double breakdown,
+    double* restrict Slater_inv,
+    double* restrict determinant) {
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_woodbury_2x2_hpc", NULL);
+  }
+
+  const int64_t m0 = Updates_index[0] - 1;
+  const int64_t m1 = Updates_index[1] - 1;
+  const double* const u0 = &(Updates[0]);
+  const double* const u1 = &(Updates[Dim]);
+
+  /* C = S^{-1} U : the two columns of the inverse that are modified */
+  double c0[Dim], c1[Dim];
+  IVDEP
+  for (int64_t i = 0; i < Dim; i++) {
+    c0[i] = Slater_inv[m0*LDS + i];
+    c1[i] = Slater_inv[m1*LDS + i];
+  }
+
+  /* B = 1 + V C */
+  double B00 = 1.0, B01 = 0.0, B10 = 0.0, B11 = 1.0;
+  IVDEP
+  for (int64_t i = 0; i < Dim; i++) {
+    B00 += u0[i] * c0[i];
+    B01 += u0[i] * c1[i];
+    B10 += u1[i] * c0[i];
+    B11 += u1[i] * c1[i];
+  }
+
+  const double detB = B00*B11 - B01*B10;
+  if (fabs(detB) < breakdown) {
+    return qmckl_failwith(context, QMCKL_FAILURE, "qmckl_woodbury_2x2_hpc",
+                          "Break-down: |det(1 + V S^-1 U)| < breakdown");
+  }
+  *determinant *= detB;
+
+  const double idet = 1.0 / detB;
+  const double i00 =  B11 * idet;
+  const double i01 = -B01 * idet;
+  const double i10 = -B10 * idet;
+  const double i11 =  B00 * idet;
+
+  /* S^{-1} <- S^{-1} - C B^{-1} V S^{-1}, one column at a time */
+  for (int64_t j = 0; j < Dim; j++) {
+    double* const col = &(Slater_inv[j*LDS]);
+    double t0 = 0.0, t1 = 0.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      t0 += u0[i] * col[i];
+      t1 += u1[i] * col[i];
+    }
+    const double e0 = i00*t0 + i01*t1;
+    const double e1 = i10*t0 + i11*t1;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      col[i] -= e0*c0[i] + e1*c1[i];
+    }
+  }
+
+  return QMCKL_SUCCESS;
+}
+    #+end_src
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_2x2(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const double* Updates,
+    const int64_t* Updates_index,
+    const double breakdown,
+    double* Slater_inv,
+    double* determinant) {
+
+  qmckl_exit_code rc;
+  double det_unused = 1.0;
+  double* const det = (determinant == NULL) ? &det_unused : determinant;
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_woodbury_2x2", NULL);
+  }
+  rc = qmckl_sm_check_args(context, "qmckl_woodbury_2x2", LDS, Dim, 2,
+                           Updates, Updates_index, breakdown, Slater_inv,
+                           QMCKL_INVALID_ARG_4, QMCKL_INVALID_ARG_5,
+                           QMCKL_INVALID_ARG_6, QMCKL_INVALID_ARG_7);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+#ifdef HAVE_HPC
+  return qmckl_woodbury_2x2_hpc(context, LDS, Dim, Updates, Updates_index,
+                                breakdown, Slater_inv, det);
+#else
+  return qmckl_woodbury_2x2_doc(context, LDS, Dim, Updates, Updates_index,
+                                breakdown, Slater_inv, det);
+#endif
+}
+    #+end_src
+
+*** Fortran interface (exposed in qmckl_f.F90)
+    #+CALL: generate_f_interface(table=qmckl_woodbury_2x2_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_2x2")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval fh_func) :comments org :exports none
+interface
+  integer (qmckl_exit_code) function qmckl_woodbury_2x2 &
+      (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+      bind(C)
+    use qmckl_constants
+    import
+    implicit none
+
+    integer (qmckl_context), intent(in)  , value :: context
+    integer (c_int64_t) , intent(in)  , value :: LDS
+    integer (c_int64_t) , intent(in)  , value :: Dim
+    real    (c_double ) , intent(in)          :: Updates(2*Dim)
+    integer (c_int64_t) , intent(in)          :: Updates_index(2)
+    real    (c_double ) , intent(in)  , value :: breakdown
+    real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+    real    (c_double ) , intent(inout)        :: determinant
+
+  end function qmckl_woodbury_2x2
+end interface
+    #+end_src
+
+*** Performance
+    This kernel replaces two calls to ~qmckl_sm_naive~ by a single pass over
+    the matrix, and it does not break down when each of the two updates would
+    have broken down on its own but the pair does not. It is the best choice
+    for an update cycle that contains exactly two updates, and it is used by
+    the blocking strategy of the report when the two updates are known to be
+    safe.
+
+*** Test :noexport:
+    #+begin_src c :tangle (eval c_test) :exports none
+printf("qmckl_woodbury_2x2\n");
+
+/* Two updates, on rows 20 and 21 */
+check_woodbury_kernel("rows 20 and 21", qmckl_woodbury_2x2_doc,
+                      qmckl_woodbury_2x2_hpc, qmckl_woodbury_2x2, Slater2,
+                      Slater_inv2, Dim, 2, Updates2, Updates_index2,
+                      -1.4432116661319376e-11, 2.367058141251457e-10);
+
+/* Two updates on the first rows, starting from the identity */
+{
+  const int64_t n = 5;
+  const int64_t len = n*n;
+  double Slater[len], Slater_inv[len], S[len];
+  double Updates[2*n];
+  int64_t Updates_index[2] = {1, 2};
+  double det_in, det_out;
+
+  for (int64_t i = 0; i < n; i++) {
+    Updates[i]     =  0.11*(i + 1);
+    Updates[n + i] = -0.07*(i + 1);
+  }
+  identity_cycle(Slater, Slater_inv, n, 2, Updates, Updates_index);
+
+  memcpy(S, Slater, len*sizeof(double));
+  det_in = 1.0;
+  det_out = determinant(S, n);
+
+  check_woodbury_kernel("rows 1 and 2 of the identity",
+                        qmckl_woodbury_2x2_doc, qmckl_woodbury_2x2_hpc,
+                        qmckl_woodbury_2x2, Slater, Slater_inv, n, 2, Updates,
+                        Updates_index, det_in, det_out);
+}
+
+/* Two updates that make B singular: the inverse is left unchanged */
+{
+  const int64_t n = 5;
+  const int64_t len = n*n;
+  double Updates[2*n], A[len], A_before[len];
+  int64_t Updates_index[2] = {1, 2};
+  double det = 1.0;
+
+  for (int64_t i = 0; i < 2*n; i++) Updates[i] = 0.0;
+  Updates[0] = -1.0;
+
+  for (int64_t i = 0; i < n; i++) {
+    for (int64_t j = 0; j < n; j++) {
+      A[i + j*n] = (i == j) ? 1.0 : 0.0;
+    }
+  }
+  memcpy(A_before, A, len*sizeof(double));
+
+  rc = qmckl_woodbury_2x2(context, n, n, Updates, Updates_index, breakdown, A, &det);
+  assert(rc == QMCKL_FAILURE);
+  assert(det == 1.0);
+  assert(memcmp(A, A_before, len*sizeof(double)) == 0);
+  printf("  %-44s rejected, inverse unchanged\n", "singular pair");
+}
+    #+end_src
+
+* Woodbury 3x3
+
+** ~qmckl_woodbury_3x3~
+   :PROPERTIES:
+   :Name:     qmckl_woodbury_3x3
+   :CRetType: qmckl_exit_code
+   :FRetType: qmckl_exit_code
+   :END:
+
+*** Introduction
+    ~qmckl_woodbury_3x3~ is the same kernel as ~qmckl_woodbury_2x2~ for three
+    rank-1 updates. The $3 \times 3$ matrix
+
+    \[
+    B = 1 + V S^{-1} U =
+    \begin{pmatrix}
+    1 + u_1^T c_1 & u_1^T c_2 & u_1^T c_3 \\
+    u_2^T c_1     & 1 + u_2^T c_2 & u_2^T c_3 \\
+    u_3^T c_1     & u_3^T c_2 & 1 + u_3^T c_3
+    \end{pmatrix},
+    \qquad c_k = S^{-1} e_{m_k},
+    \]
+
+    is inverted with the explicit cofactor formula, so no call to LAPACK is
+    needed, and the three updates are applied in a single pass over the
+    matrix.
+
+    When $|\det B| < \beta$ the updates are rejected and the kernel returns
+    ~QMCKL_FAILURE~, leaving the inverse unchanged.
+
+*** API
+    #+NAME: qmckl_woodbury_3x3_args
+    | Variable        | Type              | In/Out | Description                                       |
+    |-----------------+-------------------+--------+---------------------------------------------------|
+    | ~context~       | ~qmckl_context~   | in     | Global state                                      |
+    | ~LDS~           | ~int64_t~         | in     | Leading dimension of ~Slater_inv~                 |
+    | ~Dim~           | ~int64_t~         | in     | Dimension of the Slater matrix                    |
+    | ~Updates~       | ~double[3*Dim]~   | in     | Array containing the three updates                |
+    | ~Updates_index~ | ~int64_t[3]~      | in     | Array containing the three updated rows (1-based) |
+    | ~breakdown~     | ~double~          | in     | Break-down parameter                              |
+    | ~Slater_inv~    | ~double[Dim*LDS]~ | inout  | Array containing the inverse Slater matrix        |
+    | ~determinant~   | ~double~          | inout  | Determinant of the Slater matrix, or ~NULL~       |
+
+*** Requirements
+    - the same as for ~qmckl_woodbury_2x2~, with ~Dim >= 3~, ~Updates~
+      allocated with $3 \times \mathrm{Dim}$ elements and ~Updates_index~
+      with 3 elements
+
+*** Pedagogical kernel source (in Fortran)
+    #+begin_src f90 :tangle (eval f) :comment org :exports none
+integer function qmckl_woodbury_3x3_doc_f(context, lds, dim, upds, &
+        updates_index, breakdown, s_inv, determinant) result(info)
+  use qmckl_constants
+  implicit none
+  integer*8 , intent(in)    :: context
+  integer*8 , intent(in)    :: lds, dim
+  real*8    , intent(in)    :: upds(dim, 3)
+  integer*8 , intent(in)    :: updates_index(3)
+  real*8    , intent(in)    :: breakdown
+  real*8    , intent(inout) :: s_inv(lds, dim)
+  real*8    , intent(inout) :: determinant
+
+  real*8    , dimension(dim,dim) :: Inverse
+  real*8    , dimension(dim)     :: c1, c2, c3, t1, t2, t3, e1, e2, e3
+  real*8    , dimension(3,3)     :: B, Binv
+  real*8                         :: detB, idet
+  integer*8                      :: i, j, m1, m2, m3
+
+  info = QMCKL_FAILURE
+
+  if (context == QMCKL_NULL_CONTEXT) then
+    info = QMCKL_INVALID_CONTEXT
+    return
+  endif
+
+  Inverse(:,:) = s_inv(1:dim, 1:dim)
+
+  ! C = S^{-1} U : the three columns of the inverse that are modified
+  m1 = updates_index(1)
+  m2 = updates_index(2)
+  m3 = updates_index(3)
+  c1(:) = Inverse(:, m1)
+  c2(:) = Inverse(:, m2)
+  c3(:) = Inverse(:, m3)
+
+  ! B = 1 + V C, with V = (u_1, u_2, u_3)^T
+  B(1,1) = 1.0d0 + dot_product(upds(:,1), c1)
+  B(1,2) = dot_product(upds(:,1), c2)
+  B(1,3) = dot_product(upds(:,1), c3)
+  B(2,1) = dot_product(upds(:,2), c1)
+  B(2,2) = 1.0d0 + dot_product(upds(:,2), c2)
+  B(2,3) = dot_product(upds(:,2), c3)
+  B(3,1) = dot_product(upds(:,3), c1)
+  B(3,2) = dot_product(upds(:,3), c2)
+  B(3,3) = 1.0d0 + dot_product(upds(:,3), c3)
+
+  ! Explicit determinant and inverse of B
+  detB = B(1,1)*(B(2,2)*B(3,3) - B(2,3)*B(3,2)) &
+       - B(1,2)*(B(2,1)*B(3,3) - B(2,3)*B(3,1)) &
+       + B(1,3)*(B(2,1)*B(3,2) - B(2,2)*B(3,1))
+  if (abs(detB) < breakdown) return
+  determinant = determinant * detB
+
+  idet = 1.0d0 / detB
+  Binv(1,1) =  (B(2,2)*B(3,3) - B(2,3)*B(3,2)) * idet
+  Binv(1,2) = -(B(1,2)*B(3,3) - B(1,3)*B(3,2)) * idet
+  Binv(1,3) =  (B(1,2)*B(2,3) - B(1,3)*B(2,2)) * idet
+  Binv(2,1) = -(B(2,1)*B(3,3) - B(2,3)*B(3,1)) * idet
+  Binv(2,2) =  (B(1,1)*B(3,3) - B(1,3)*B(3,1)) * idet
+  Binv(2,3) = -(B(1,1)*B(2,3) - B(1,3)*B(2,1)) * idet
+  Binv(3,1) =  (B(2,1)*B(3,2) - B(2,2)*B(3,1)) * idet
+  Binv(3,2) = -(B(1,1)*B(3,2) - B(1,2)*B(3,1)) * idet
+  Binv(3,3) =  (B(1,1)*B(2,2) - B(1,2)*B(2,1)) * idet
+
+  ! E = B^{-1} V S^{-1}
+  t1(:) = matmul(upds(:,1), Inverse)
+  t2(:) = matmul(upds(:,2), Inverse)
+  t3(:) = matmul(upds(:,3), Inverse)
+  e1(:) = Binv(1,1)*t1(:) + Binv(1,2)*t2(:) + Binv(1,3)*t3(:)
+  e2(:) = Binv(2,1)*t1(:) + Binv(2,2)*t2(:) + Binv(2,3)*t3(:)
+  e3(:) = Binv(3,1)*t1(:) + Binv(3,2)*t2(:) + Binv(3,3)*t3(:)
+
+  ! S^{-1} = S^{-1} - C E
+  do j = 1, dim
+    do i = 1, dim
+      Inverse(i,j) = Inverse(i,j) - c1(i)*e1(j) - c2(i)*e2(j) - c3(i)*e3(j)
+    end do
+  end do
+
+  s_inv(1:dim, 1:dim) = Inverse
+
+  info = QMCKL_SUCCESS
+
+end function qmckl_woodbury_3x3_doc_f
+    #+end_src
+
+**** C interface (not directly exposed)
+    #+CALL: generate_c_interface(table=qmckl_woodbury_3x3_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_3x3_doc")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval f) :comments org :exports none
+integer(c_int32_t) function qmckl_woodbury_3x3_doc &
+    (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+    bind(C) result(info)
+
+  use qmckl_constants
+  implicit none
+
+  integer (qmckl_context), intent(in)  , value :: context
+  integer (c_int64_t) , intent(in)  , value :: LDS
+  integer (c_int64_t) , intent(in)  , value :: Dim
+  real    (c_double ) , intent(in)          :: Updates(3*Dim)
+  integer (c_int64_t) , intent(in)          :: Updates_index(3)
+  real    (c_double ) , intent(in)  , value :: breakdown
+  real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+  real    (c_double ) , intent(inout)        :: determinant
+
+  integer(c_int32_t), external :: qmckl_woodbury_3x3_doc_f
+  info = qmckl_woodbury_3x3_doc_f &
+         (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant)
+
+end function qmckl_woodbury_3x3_doc
+    #+end_src
+
+*** C headers (exposed in qmckl.h)
+    #+CALL: generate_c_header(table=qmckl_woodbury_3x3_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_3x3")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_func) :comments org
+qmckl_exit_code qmckl_woodbury_3x3 (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_woodbury_3x3_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_3x3_doc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_3x3_doc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+    #+CALL: generate_private_c_header(table=qmckl_woodbury_3x3_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_3x3_hpc")
+
+    #+RESULTS:
+    #+begin_src c :tangle (eval h_private_func) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_3x3_hpc (
+      const qmckl_context context,
+      const int64_t LDS,
+      const int64_t Dim,
+      const double* Updates,
+      const int64_t* Updates_index,
+      const double breakdown,
+      double* Slater_inv,
+      double* determinant ); 
+    #+end_src
+
+*** C sources
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_3x3_hpc(
+    const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const double* restrict Updates,
+    const int64_t* restrict Updates_index,
+    const double breakdown,
+    double* restrict Slater_inv,
+    double* restrict determinant) {
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_woodbury_3x3_hpc", NULL);
+  }
+
+  const int64_t m0 = Updates_index[0] - 1;
+  const int64_t m1 = Updates_index[1] - 1;
+  const int64_t m2 = Updates_index[2] - 1;
+  const double* const u0 = &(Updates[0]);
+  const double* const u1 = &(Updates[Dim]);
+  const double* const u2 = &(Updates[2*Dim]);
+
+  /* C = S^{-1} U : the three columns of the inverse that are modified */
+  double c0[Dim], c1[Dim], c2[Dim];
+  IVDEP
+  for (int64_t i = 0; i < Dim; i++) {
+    c0[i] = Slater_inv[m0*LDS + i];
+    c1[i] = Slater_inv[m1*LDS + i];
+    c2[i] = Slater_inv[m2*LDS + i];
+  }
+
+  /* B = 1 + V C, stored row-major in B[0..8] */
+  double B[9] = {1.0, 0.0, 0.0,
+                 0.0, 1.0, 0.0,
+                 0.0, 0.0, 1.0};
+  IVDEP
+  for (int64_t i = 0; i < Dim; i++) {
+    B[0] += u0[i] * c0[i];
+    B[1] += u0[i] * c1[i];
+    B[2] += u0[i] * c2[i];
+    B[3] += u1[i] * c0[i];
+    B[4] += u1[i] * c1[i];
+    B[5] += u1[i] * c2[i];
+    B[6] += u2[i] * c0[i];
+    B[7] += u2[i] * c1[i];
+    B[8] += u2[i] * c2[i];
+  }
+
+  const double detB = B[0] * (B[4]*B[8] - B[5]*B[7])
+                    - B[1] * (B[3]*B[8] - B[5]*B[6])
+                    + B[2] * (B[3]*B[7] - B[4]*B[6]);
+  if (fabs(detB) < breakdown) {
+    return qmckl_failwith(context, QMCKL_FAILURE, "qmckl_woodbury_3x3_hpc",
+                          "Break-down: |det(1 + V S^-1 U)| < breakdown");
+  }
+  *determinant *= detB;
+
+  const double idet = 1.0 / detB;
+  double Binv[9];
+  Binv[0] =  (B[4]*B[8] - B[7]*B[5]) * idet;
+  Binv[1] = -(B[1]*B[8] - B[7]*B[2]) * idet;
+  Binv[2] =  (B[1]*B[5] - B[4]*B[2]) * idet;
+  Binv[3] = -(B[3]*B[8] - B[6]*B[5]) * idet;
+  Binv[4] =  (B[0]*B[8] - B[6]*B[2]) * idet;
+  Binv[5] = -(B[0]*B[5] - B[3]*B[2]) * idet;
+  Binv[6] =  (B[3]*B[7] - B[6]*B[4]) * idet;
+  Binv[7] = -(B[0]*B[7] - B[6]*B[1]) * idet;
+  Binv[8] =  (B[0]*B[4] - B[3]*B[1]) * idet;
+
+  /* S^{-1} <- S^{-1} - C B^{-1} V S^{-1}, one column at a time */
+  for (int64_t j = 0; j < Dim; j++) {
+    double* const col = &(Slater_inv[j*LDS]);
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      t0 += u0[i] * col[i];
+      t1 += u1[i] * col[i];
+      t2 += u2[i] * col[i];
+    }
+    const double e0 = Binv[0]*t0 + Binv[1]*t1 + Binv[2]*t2;
+    const double e1 = Binv[3]*t0 + Binv[4]*t1 + Binv[5]*t2;
+    const double e2 = Binv[6]*t0 + Binv[7]*t1 + Binv[8]*t2;
+    IVDEP
+    for (int64_t i = 0; i < Dim; i++) {
+      col[i] -= e0*c0[i] + e1*c1[i] + e2*c2[i];
+    }
+  }
+
+  return QMCKL_SUCCESS;
+}
+    #+end_src
+
+    #+begin_src c :tangle (eval c) :comments org :exports none
+qmckl_exit_code qmckl_woodbury_3x3(const qmckl_context context,
+    const int64_t LDS,
+    const int64_t Dim,
+    const double* Updates,
+    const int64_t* Updates_index,
+    const double breakdown,
+    double* Slater_inv,
+    double* determinant) {
+
+  qmckl_exit_code rc;
+  double det_unused = 1.0;
+  double* const det = (determinant == NULL) ? &det_unused : determinant;
+
+  if (qmckl_context_check(context) == QMCKL_NULL_CONTEXT) {
+    return qmckl_failwith(context, QMCKL_INVALID_CONTEXT,
+                          "qmckl_woodbury_3x3", NULL);
+  }
+  rc = qmckl_sm_check_args(context, "qmckl_woodbury_3x3", LDS, Dim, 3,
+                           Updates, Updates_index, breakdown, Slater_inv,
+                           QMCKL_INVALID_ARG_4, QMCKL_INVALID_ARG_5,
+                           QMCKL_INVALID_ARG_6, QMCKL_INVALID_ARG_7);
+  if (rc != QMCKL_SUCCESS) return rc;
+
+#ifdef HAVE_HPC
+  return qmckl_woodbury_3x3_hpc(context, LDS, Dim, Updates, Updates_index,
+                                breakdown, Slater_inv, det);
+#else
+  return qmckl_woodbury_3x3_doc(context, LDS, Dim, Updates, Updates_index,
+                                breakdown, Slater_inv, det);
+#endif
+}
+    #+end_src
+
+*** Fortran interface (exposed in qmckl_f.F90)
+    #+CALL: generate_f_interface(table=qmckl_woodbury_3x3_args,rettyp="qmckl_exit_code",fname="qmckl_woodbury_3x3")
+
+    #+RESULTS:
+    #+begin_src f90 :tangle (eval fh_func) :comments org :exports none
+interface
+  integer (qmckl_exit_code) function qmckl_woodbury_3x3 &
+      (context, LDS, Dim, Updates, Updates_index, breakdown, Slater_inv, determinant) &
+      bind(C)
+    use qmckl_constants
+    import
+    implicit none
+
+    integer (qmckl_context), intent(in)  , value :: context
+    integer (c_int64_t) , intent(in)  , value :: LDS
+    integer (c_int64_t) , intent(in)  , value :: Dim
+    real    (c_double ) , intent(in)          :: Updates(3*Dim)
+    integer (c_int64_t) , intent(in)          :: Updates_index(3)
+    real    (c_double ) , intent(in)  , value :: breakdown
+    real    (c_double ) , intent(inout)        :: Slater_inv(Dim*LDS)
+    real    (c_double ) , intent(inout)        :: determinant
+
+  end function qmckl_woodbury_3x3
+end interface
+    #+end_src
+
+*** Performance
+    This kernel applies three updates in a single pass over the matrix, with
+    an arithmetic intensity close to that of the $2 \times 2$ kernel. It is
+    the elementary block of the blocking strategy of the report, where the
+    total number of updates is first divided in blocks of three.
+
+*** Test :noexport:
+    #+begin_src c :tangle (eval c_test) :exports none
+printf("qmckl_woodbury_3x3\n");
+
+/* Three updates, on rows 12, 13 and 21 */
+check_woodbury_kernel("rows 12, 13 and 21", qmckl_woodbury_3x3_doc,
+                      qmckl_woodbury_3x3_hpc, qmckl_woodbury_3x3, Slater3,
+                      Slater_inv3, Dim, 3, Updates3, Updates_index3,
+                      -1.23743195512859e-9, 1.602708950725074e-10);
+
+/* Three updates on the first rows, starting from the identity */
+{
+  const int64_t n = 5;
+  const int64_t len = n*n;
+  double Slater[len], Slater_inv[len], S[len];
+  double Updates[3*n];
+  int64_t Updates_index[3] = {1, 2, 3};
+  double det_out;
+
+  for (int64_t i = 0; i < n; i++) {
+    Updates[i]       =  0.11*(i + 1);
+    Updates[n + i]   = -0.07*(i + 1);
+    Updates[2*n + i] =  0.05*(i + 1);
+  }
+  identity_cycle(Slater, Slater_inv, n, 3, Updates, Updates_index);
+
+  memcpy(S, Slater, len*sizeof(double));
+  det_out = determinant(S, n);
+
+  check_woodbury_kernel("rows 1, 2 and 3 of the identity",
+                        qmckl_woodbury_3x3_doc, qmckl_woodbury_3x3_hpc,
+                        qmckl_woodbury_3x3, Slater, Slater_inv, n, 3, Updates,
+                        Updates_index, 1.0, det_out);
+}
+
+/* A dimension that is not a multiple of the SIMD length, larger than the
+   dimensions of the test data */
+{
+  const int64_t n = 25;
+  const int64_t len = n*n;
+  double Slater[len], Slater_inv[len], S[len];
+  double Updates[3*n];
+  int64_t Updates_index[3] = {1, 13, 25};
+  double det_out;
+
+  for (int64_t i = 0; i < n; i++) {
+    Updates[i]       = -0.01*(i + 1);
+    Updates[n + i]   =  0.02*(i + 1);
+    Updates[2*n + i] = -0.03*(i + 1);
+  }
+  identity_cycle(Slater, Slater_inv, n, 3, Updates, Updates_index);
+
+  memcpy(S, Slater, len*sizeof(double));
+  det_out = determinant(S, n);
+
+  check_woodbury_kernel("rows 1, 13 and 25, Dim = 25",
+                        qmckl_woodbury_3x3_doc, qmckl_woodbury_3x3_hpc,
+                        qmckl_woodbury_3x3, Slater, Slater_inv, n, 3, Updates,
+                        Updates_index, 1.0, det_out);
+}
+    #+end_src
+
+* End of files                                                     :noexport:
+  #+begin_src c :comments link :tangle (eval c_test) :exports none
+assert(qmckl_context_destroy(context) == QMCKL_SUCCESS);
+return 0;
+}
+  #+end_src
+
+# -*- mode: org -*-
+# vim: syntax=c

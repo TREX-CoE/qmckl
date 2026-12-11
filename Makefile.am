@@ -48,7 +48,7 @@ qmckl_h = include/qmckl.h
 qmckl_f = include/qmckl_f.F90
 qmckl_fo = include/qmckl_f.o
 include_HEADERS = $(qmckl_h) $(qmckl_f)
-test_headers = include/chbrclf.h include/n2.h
+test_headers = include/chbrclf.h include/n2.h share/qmckl/test_data/sm_test.h
 
 QMCKL_TEST_DIR = $(abs_srcdir)/share/qmckl/test_data/
 
