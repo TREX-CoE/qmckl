@@ -515,6 +515,44 @@ def process_doc(org_file: str, audit: dict) -> None:
     audit[name] = a
 
 
+LANDING_ADDED: list[str] = []
+
+
+def sync_landing_doclist(text: str) -> str:
+    """Append to the landing Documentation list any page of org/table_of_contents
+    that is missing from it.
+
+    The list carries a hand-written one-line description per page, so it is
+    edited by hand; a page added to the docs (Sherman-Morrison-Woodbury,
+    2026-12) was silently missing from it. The fallback description is the
+    page's first paragraph, the same sentence the docs page uses as its meta
+    description.
+    """
+    m = re.search(r'(<ul class="doclist">)(.*?)(\s*</ul>)', text, re.S)
+    if not m:
+        return text
+    listed = set(re.findall(r'href="docs/([^"]+)"', m.group(2)))
+    entries = []
+    for f in TOC:
+        page = f.replace(".org", ".html")
+        if page in listed:
+            continue
+        org = ORG / f
+        src = org.read_text()
+        mt = re.search(r"^#\+TITLE:\s*(.+)$", src, re.M)
+        title = mt.group(1).strip() if mt else page.replace(".html", "").replace("_", " ")
+        exported = ORG / page
+        desc = first_paragraph(exported.read_text()) if exported.exists() else ""
+        desc_html = f'\n        <p class="desc">{html.escape(desc)}</p>' if desc else ""
+        entries.append(
+            f'    <li><span class="fn"><a href="docs/{page}">{html.escape(title)}</a></span>{desc_html}</li>'
+        )
+        LANDING_ADDED.append(page)
+    if entries:
+        text = text[: m.end(2)] + "\n" + "\n".join(entries) + text[m.end(2):]
+    return text
+
+
 def process_landing() -> None:
     """Highlight <pre data-lang="X"> blocks of tools/index.html and write
     OUT_DIR/index.html."""
@@ -535,6 +573,7 @@ def process_landing() -> None:
         )
 
     t = re.sub(r'<pre data-lang="([^"]+)"[^>]*>(.*?)</pre>', sub, t, flags=re.S)
+    t = sync_landing_doclist(t)
     (SITE / "index.html").write_text(t)
 
 
@@ -569,6 +608,7 @@ def main() -> None:
         "example_files": {f: n for a in audit.values() for f, n in a["example_files"].items()},
         "example_missing": [f for a in audit.values() for f in a["example_missing"]],
         "broken_links": [x for a in audit.values() for x in a["broken_links"]],
+        "landing_added": LANDING_ADDED,
         "residual_body": {k: v for k, v in ((k, a["residual_body"]) for k, a in audit.items()) if v},
     }
     (SITE / "tools").mkdir(exist_ok=True)
