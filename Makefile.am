@@ -81,6 +81,9 @@ ln_s_verbose_0 = @echo "  LN_S     $<";
 tools_qmckl_scm = tools/qmckl.scm
 EXTRA_DIST += $(tools_qmckl_scm) $(test_headers)
 
+# Files needed by users of the source code distribution tarball
+EXTRA_DIST += cmake/FindQMCKL.cmake README.md LICENSE
+
 # Documentation rules
 if HAVE_DOC
 htmlize_el = $(htmldir_loc)/htmlize.el

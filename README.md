@@ -157,6 +157,15 @@ If you are working with the org-mode source files (maintainer mode):
    cd qmckl-*
    ```
 
+   The `qmckl-X.Y.Z.tar.gz` asset of a release is produced with `make dist`:
+   it already contains the generated `configure` script and the generated
+   sources, so `autoconf`, `automake` and `libtool` are not needed.
+
+   The `Source code (tar.gz)` links that GitHub adds to every release, and the
+   `github.com/TREX-CoE/qmckl/archive/refs/tags/` URLs, are `git archive`
+   snapshots of the repository: they contain `configure.ac` but no
+   `configure`, and building them requires `./autogen.sh` first.
+
 2. **Configure the build**:
    ```bash
    ./configure

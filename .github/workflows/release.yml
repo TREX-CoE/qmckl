@@ -1,0 +1,81 @@
+name: release
+
+# Publish a source distribution built with `make dist`.
+#
+# Only a `make dist` tarball contains the generated `configure` script,
+# `Makefile.in` and the tangled sources, so that `./configure && make` works
+# without autoconf/automake/libtool. The archives GitHub generates by itself
+# ("Source code (tar.gz)" on the release page) are `git archive` snapshots and
+# never contain `configure`: they are not what this workflow publishes.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag to build and publish (for example v1.2.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  dist:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve the tag and the version
+        id: meta
+        run: |
+          ref="${{ inputs.ref || github.ref_name }}"
+          case "${ref}" in
+            v*) ;;
+            *) echo "'${ref}' is not a version tag (v*)" >&2 ; exit 1 ;;
+          esac
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+          echo "version=${ref#v}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config gfortran emacs-nox
+
+      # TREXIO is not installed on purpose: `--without-trexio` keeps this job
+      # dependency-light and does not change the content of the tarball.
+      # `make dist` needs emacs to build the html/text documentation.
+      - name: Build the source distribution
+        run: |
+          ./autogen.sh
+          ./configure --without-trexio
+          make dist
+
+      - name: Check the tarball
+        run: |
+          tgz="qmckl-${{ steps.meta.outputs.version }}.tar.gz"
+          test -f "${tgz}"
+          tar tzf "${tgz}" | grep -qx "qmckl-${{ steps.meta.outputs.version }}/configure"
+          rm -rf /tmp/dist && mkdir -p /tmp/dist
+          tar xzf "${tgz}" -C /tmp/dist
+          cd "/tmp/dist/qmckl-${{ steps.meta.outputs.version }}"
+          ./configure --without-trexio --without-openmp
+          # Serial build: parallel compilation of include/qmckl_f.F90 races on
+          # the gfortran module file qmckl.mod0 (observed with -j8).
+          make
+          make check
+
+      - name: Publish the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="${{ steps.meta.outputs.ref }}"
+          tgz="qmckl-${{ steps.meta.outputs.version }}.tar.gz"
+          gh release view "${ref}" > /dev/null 2>&1 || \
+            gh release create "${ref}" --verify-tag \
+              --title "QMCkl ${{ steps.meta.outputs.version }}" --generate-notes
+          gh release upload "${ref}" "${tgz}" --clobber
