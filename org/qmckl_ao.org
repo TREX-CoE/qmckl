@@ -4473,8 +4473,10 @@ qmckl_ao_slater_vgl_hpc(const qmckl_context context,
     VGL[2*ldv + i] = grad_coef * y_over_r;
     VGL[3*ldv + i] = grad_coef * z_over_r;
 
-    // Laplacian coefficient
-    const double lapl_coef = n_val * (n_val - 1.0) * r_inv_2 - 2.0 * n_val * alpha * r_inv + alpha * alpha;
+    // Laplacian coefficient: f'' + (2/r) f' for f = r^n exp(-alpha r),
+    // with f'/f = n/r - alpha
+    const double lapl_coef = n_val * (n_val + 1.0) * r_inv_2
+                           - 2.0 * alpha * (n_val + 1.0) * r_inv + alpha * alpha;
     VGL[4*ldv + i] = lapl_coef * val;
   }
 
@@ -4584,6 +4586,70 @@ end function test_qmckl_ao_slater_vgl
     #+begin_src c :tangle (eval c_test) :exports none
 int test_qmckl_ao_slater_vgl(qmckl_context context);
 assert(0 == test_qmckl_ao_slater_vgl(context));
+    #+end_src
+
+*** Test the hpc kernel against the Fortran reference               :noexport:
+
+    The Fortran ~qmckl_ao_slater_vgl~ is the reference: the hpc kernel must
+    return the same five rows. Its Laplacian is also checked against the
+    analytic value of $f'' + (2/r) f'$, taken from a central finite
+    difference of $f = r^n \exp(-a r)$ and independent of both kernels.
+
+    #+begin_src c :tangle (eval c_test) :exports none
+{
+  const double Xs[3] = {1.1, 2.2, 3.3};
+  const double Rs[3] = {0.1, 1.2, -2.3};
+  const int64_t Ns[4] = {1, 2, 3, 5};
+  const double As[4] = {0.5, 1.0, 1.7, 2.5};
+  const int64_t ns = 4;
+  const int64_t ldvs = 4;
+  double VGL_ref[5][4];
+  double VGL_hpc[5][4];
+
+  rc = qmckl_ao_slater_vgl(context, Xs, Rs, ns, Ns, As, &(VGL_ref[0][0]), ldvs);
+  assert(rc == QMCKL_SUCCESS);
+  rc = qmckl_ao_slater_vgl_hpc(context, Xs, Rs, &ns, Ns, As, &(VGL_hpc[0][0]), ldvs);
+  assert(rc == QMCKL_SUCCESS);
+
+  for (int64_t k=0 ; k<ns ; ++k) {
+    for (int row=0 ; row<5 ; ++row) {
+      assert(fabs(VGL_hpc[row][k] - VGL_ref[row][k]) <= 1.e-12*fabs(VGL_ref[row][k]) + 1.e-15);
+    }
+  }
+
+  /* Laplacian from f'' + (2/r) f' by central differences in r (radial
+     function: the 3D Laplacian at r is exactly the radial one) */
+  const double rs = sqrt((Xs[0]-Rs[0])*(Xs[0]-Rs[0])
+                       + (Xs[1]-Rs[1])*(Xs[1]-Rs[1])
+                       + (Xs[2]-Rs[2])*(Xs[2]-Rs[2]));
+  const double hs = 1.e-4 * rs;
+  for (int64_t k=0 ; k<ns ; ++k) {
+    const double v0 = pow(rs, Ns[k]) * exp(-As[k]*rs);
+    const double vp = pow(rs+hs, Ns[k]) * exp(-As[k]*(rs+hs));
+    const double vm = pow(rs-hs, Ns[k]) * exp(-As[k]*(rs-hs));
+    const double fd_lapl = (vp - 2.0*v0 + vm)/(hs*hs) + (vp - vm)/(hs*rs);
+    assert(fabs(VGL_hpc[4][k] - fd_lapl) <= 1.e-6*fabs(fd_lapl));
+    /* the value row, for the same point */
+    assert(fabs(VGL_hpc[0][k] - v0) <= 1.e-14*fabs(v0));
+  }
+
+  /* r = 0: the pinned behaviour of the Fortran reference is kept */
+  {
+    const double X0[3] = {0.3, -0.4, 0.5};
+    const int64_t ns0 = 2;
+    const int64_t N0[2] = {1, 2};
+    const double A0[2] = {1.0, 1.0};
+    double VGL0[5][2];
+    rc = qmckl_ao_slater_vgl_hpc(context, X0, X0, &ns0, N0, A0, &(VGL0[0][0]), 2);
+    assert(rc == QMCKL_SUCCESS);
+    assert(fabs(VGL0[0][0] - 1.0) < 1.e-15);
+    assert(fabs(VGL0[0][1]) < 1.e-15);
+    for (int row=1 ; row<5 ; ++row) {
+      assert(fabs(VGL0[row][0]) < 1.e-15);
+      assert(fabs(VGL0[row][1]) < 1.e-15);
+    }
+  }
+}
     #+end_src
 
 *** Test shell functions                                           :noexport:
